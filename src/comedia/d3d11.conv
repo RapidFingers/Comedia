@@ -1,0 +1,1497 @@
+{.profile: system.}
+
+# Comedia — бэкенд Direct3D 11.
+#
+# Устройство создаётся через `D3D11CreateDeviceAndSwapChain`, когда у окна есть
+# HWND (окно даёт Cowindow), и через `D3D11CreateDevice` — когда окна нет и
+# кадр остаётся в текстуре для чтения. Шейдеры компилируются `D3DCompile` из
+# `d3dcompiler_47.dll`, состояния конвейера создаются один раз на пайплайн.
+#
+# Слоты vtable неочевидны: ID3D11DeviceContext наследует ID3D11DeviceChild,
+# поэтому его методы начинаются с 7, а не с 3. Ошибка в номере слота не даёт
+# ошибки компиляции — она даёт падение процесса, поэтому номера вынесены в
+# константы и проверены на живом драйвере.
+
+import core/mem
+import core/seq
+import core/string
+import comedia/types
+import comedia/backend
+
+# ---------------------------------------------------------------------------
+# Слоты vtable
+# ---------------------------------------------------------------------------
+
+const
+  # IUnknown
+  SlotRelease = 2
+  # ID3D11Device
+  SlotDevCreateBuffer = 3
+  SlotDevCreateTexture2D = 5
+  SlotDevCreateSrv = 7
+  SlotDevCreateRtv = 9
+  SlotDevCreateDsv = 10
+  SlotDevCreateInputLayout = 11
+  SlotDevCreateVertexShader = 12
+  SlotDevCreatePixelShader = 15
+  SlotDevCreateDepthStencilState = 21
+  SlotDevCreateRasterizerState = 22
+  SlotDevCreateSampler = 23
+  SlotDevGetFeatureLevel = 37
+  # ID3D11DeviceContext (после четырёх методов ID3D11DeviceChild)
+  SlotCtxVSSetConstantBuffers = 7
+  SlotCtxPSSetShaderResources = 8
+  SlotCtxPSSetSamplers = 10
+  SlotCtxVSSetShader = 11
+  SlotCtxDrawIndexed = 12
+  SlotCtxDraw = 13
+  SlotCtxMap = 14
+  SlotCtxUnmap = 15
+  SlotCtxPSSetShader = 9
+  SlotCtxPSSetConstantBuffers = 16
+  SlotCtxIASetInputLayout = 17
+  SlotCtxIASetVertexBuffers = 18
+  SlotCtxIASetIndexBuffer = 19
+  SlotCtxIASetPrimitiveTopology = 24
+  SlotCtxOMSetRenderTargets = 33
+  SlotCtxOMSetDepthStencilState = 36
+  SlotCtxRSSetState = 43
+  SlotCtxRSSetViewports = 44
+  SlotCtxRSSetScissorRects = 45
+  SlotCtxCopyResource = 47
+  SlotCtxUpdateSubresource = 48
+  SlotCtxClearRtv = 50
+  SlotCtxClearDsv = 53
+  # IDXGISwapChain
+  SlotSwapPresent = 8
+  SlotSwapGetBuffer = 9
+  SlotSwapResizeBuffers = 13
+
+# Форматы DXGI
+const
+  DxgiRgba8 = 28
+  DxgiRgba8Srgb = 29
+  DxgiBgra8 = 87
+  DxgiDepth32 = 40
+  DxgiDepth24S8 = 45
+
+const
+  FmtR32Float = 41
+  FmtR32G32Float = 16
+  FmtR32G32B32Float = 6
+  FmtR32G32B32A32Float = 2
+
+# D3D11_USAGE — тип uint32, как поля структур.
+const
+  UsageDefault: uint32 = 0
+  UsageDynamic: uint32 = 2
+  UsageStaging: uint32 = 3
+
+# D3D11_BIND_*
+const
+  BindVertexBuffer: uint32 = 1
+  BindIndexBuffer: uint32 = 2
+  BindConstantBuffer: uint32 = 4
+  BindShaderResource: uint32 = 8
+  BindRenderTarget: uint32 = 0x20
+  BindDepthStencil: uint32 = 0x40
+
+# D3D11_CPU_ACCESS_*
+const
+  CpuWrite: uint32 = 0x10000
+  CpuRead: uint32 = 0x20000
+
+# D3D11_MAP_*
+const
+  MapRead: uint32 = 1
+  MapWriteDiscard: uint32 = 4
+
+# D3D11_CLEAR_*
+const
+  ClearDepth: uint32 = 1
+  ClearStencil: uint32 = 2
+
+# DXGI
+const
+  DxgiUsageRenderTarget: uint32 = 0x20
+  SwapEffectDiscard: uint32 = 1
+  SdkVersion = 7
+
+# ---------------------------------------------------------------------------
+# Структуры C
+# ---------------------------------------------------------------------------
+
+type
+  SwapChainDesc = object
+    ## DXGI_SWAP_CHAIN_DESC, 72 байта.
+    width: uint32
+    height: uint32
+    refreshNum: uint32
+    refreshDen: uint32
+    format: uint32
+    scanlineOrdering: uint32
+    scaling: uint32
+    sampleCount: uint32
+    sampleQuality: uint32
+    bufferUsage: uint32
+    bufferCount: uint32
+    outputWindow: pointer
+    windowed: int32
+    swapEffect: uint32
+    flags: uint32
+
+  Tex2DDesc = object
+    ## D3D11_TEXTURE2D_DESC, 44 байта.
+    width: uint32
+    height: uint32
+    mipLevels: uint32
+    arraySize: uint32
+    format: uint32
+    sampleCount: uint32
+    sampleQuality: uint32
+    usage: uint32
+    bindFlags: uint32
+    cpuAccessFlags: uint32
+    miscFlags: uint32
+
+  SubresourceData = object
+    ## D3D11_SUBRESOURCE_DATA, 16 байт.
+    sysMem: pointer
+    sysMemPitch: uint32
+    sysMemSlicePitch: uint32
+
+  BufferDesc = object
+    ## D3D11_BUFFER_DESC, 24 байта.
+    byteWidth: uint32
+    usage: uint32
+    bindFlags: uint32
+    cpuAccessFlags: uint32
+    miscFlags: uint32
+    structureByteStride: uint32
+
+  SamplerDescC = object
+    ## D3D11_SAMPLER_DESC, 52 байта.
+    filter: uint32
+    addressU: uint32
+    addressV: uint32
+    addressW: uint32
+    mipLodBias: float32
+    maxAnisotropy: uint32
+    comparisonFunc: uint32
+    borderColor0: float32
+    borderColor1: float32
+    borderColor2: float32
+    borderColor3: float32
+    minLod: float32
+    maxLod: float32
+
+  RasterDesc = object
+    ## D3D11_RASTERIZER_DESC, 40 байт.
+    fillMode: uint32
+    cullMode: uint32
+    frontCounterClockwise: int32
+    depthBias: int32
+    depthBiasClamp: float32
+    slopeScaledDepthBias: float32
+    depthClipEnable: int32
+    scissorEnable: int32
+    multisampleEnable: int32
+    antialiasedLineEnable: int32
+
+  StencilOpDesc = object
+    ## D3D11_DEPTH_STENCILOP_DESC, 16 байт.
+    stencilFailOp: uint32
+    depthFailOp: uint32
+    passOp: uint32
+    comparisonFunc: uint32
+
+  DepthStencilDesc = object
+    ## D3D11_DEPTH_STENCIL_DESC, 52 байта.
+    depthEnable: int32
+    depthWriteMask: uint32
+    depthFunc: uint32
+    stencilEnable: int32
+    stencilReadMask: uint8
+    stencilWriteMask: uint8
+    front: StencilOpDesc
+    back: StencilOpDesc
+
+  InputElementDesc = object
+    ## D3D11_INPUT_ELEMENT_DESC, 32 байта.
+    semanticName: pointer
+    semanticIndex: uint32
+    format: uint32
+    inputSlot: uint32
+    alignedByteOffset: uint32
+    inputSlotClass: uint32
+    instanceDataStepRate: uint32
+
+  MappedSubresource = object
+    ## D3D11_MAPPED_SUBRESOURCE, 16 байт.
+    data: pointer
+    rowPitch: uint32
+    depthPitch: uint32
+
+  ViewportC = object
+    ## D3D11_VIEWPORT, 24 байта.
+    topLeftX: float32
+    topLeftY: float32
+    width: float32
+    height: float32
+    minDepth: float32
+    maxDepth: float32
+
+  RectC = object
+    ## D3D11_RECT, 16 байт.
+    left: int32
+    top: int32
+    right: int32
+    bottom: int32
+
+  Iid = object
+    ## GUID; для GetBuffer нужен IID_ID3D11Texture2D.
+    data1: uint32
+    data2: uint16
+    data3: uint16
+    data4: array[8, byte]
+
+# ---------------------------------------------------------------------------
+# Указатели на методы
+# ---------------------------------------------------------------------------
+
+type
+  ReleaseFn = proc(self: pointer): uint32
+  CreateBufferFn = proc(self: pointer, desc: ptr BufferDesc, initial: pointer,
+                        buffer: var pointer): int32
+  CreateTexture2DFn = proc(self: pointer, desc: ptr Tex2DDesc, initial: pointer,
+                           texture: var pointer): int32
+  CreateViewFn = proc(self: pointer, resource: pointer, desc: pointer,
+                      view: var pointer): int32
+  CreateInputLayoutFn = proc(self: pointer, elements: pointer, count: uint32,
+                             bytecode: pointer, bytecodeSize: uint64,
+                             layout: var pointer): int32
+  CreateShaderFn = proc(self: pointer, bytecode: pointer, bytecodeSize: uint64,
+                        linkage: pointer, shader: var pointer): int32
+  CreateRasterizerFn = proc(self: pointer, desc: ptr RasterDesc,
+                            state: var pointer): int32
+  CreateDepthStateFn = proc(self: pointer, desc: ptr DepthStencilDesc,
+                            state: var pointer): int32
+  CreateSamplerFn = proc(self: pointer, desc: ptr SamplerDescC,
+                         sampler: var pointer): int32
+  GetFeatureLevelFn = proc(self: pointer): int32
+  OMSetRenderTargetsFn = proc(self: pointer, count: uint32, views: pointer,
+                              depth: pointer): void
+  ClearRtvFn = proc(self: pointer, view: pointer, color: pointer): void
+  ClearDsvFn = proc(self: pointer, view: pointer, flags: uint32,
+                    depth: float32, stencil: uint8): void
+  CopyResourceFn = proc(self: pointer, dst: pointer, src: pointer): void
+  UpdateSubresourceFn = proc(self: pointer, resource: pointer,
+                             subresource: uint32, box: pointer, data: pointer,
+                             rowPitch: uint32, depthPitch: uint32): void
+  MapFn = proc(self: pointer, resource: pointer, subresource: uint32,
+               mapType: uint32, flags: uint32,
+               mapped: ptr MappedSubresource): int32
+  UnmapFn = proc(self: pointer, resource: pointer, subresource: uint32): void
+  RSSetViewportsFn = proc(self: pointer, count: uint32,
+                          viewports: pointer): void
+  RSSetScissorRectsFn = proc(self: pointer, count: uint32,
+                             rects: pointer): void
+  SetShaderFn = proc(self: pointer, shader: pointer, instances: pointer,
+                     count: uint32): void
+  SetConstantBuffersFn = proc(self: pointer, start: uint32, count: uint32,
+                              buffers: pointer): void
+  SetShaderResourcesFn = proc(self: pointer, start: uint32, count: uint32,
+                              views: pointer): void
+  SetSamplersFn = proc(self: pointer, start: uint32, count: uint32,
+                       samplers: pointer): void
+  SetInputLayoutFn = proc(self: pointer, layout: pointer): void
+  SetVertexBuffersFn = proc(self: pointer, start: uint32, count: uint32,
+                            buffers: pointer, strides: pointer,
+                            offsets: pointer): void
+  SetIndexBufferFn = proc(self: pointer, buffer: pointer, format: uint32,
+                          offset: uint32): void
+  SetTopologyFn = proc(self: pointer, topology: uint32): void
+  RSSetStateFn = proc(self: pointer, state: pointer): void
+  OMSetDepthStateFn = proc(self: pointer, state: pointer,
+                          stencilRef: uint32): void
+  DrawIndexedFn = proc(self: pointer, count: uint32, start: uint32,
+                       baseVertex: int32): void
+  DrawFn = proc(self: pointer, count: uint32, start: uint32): void
+  PresentFn = proc(self: pointer, sync: uint32, flags: uint32): int32
+  GetBufferFn = proc(self: pointer, index: uint32, iid: pointer,
+                     surface: var pointer): int32
+  ResizeBuffersFn = proc(self: pointer, count: uint32, width: uint32,
+                         height: uint32, format: uint32, flags: uint32): int32
+  BlobBufferFn = proc(self: pointer): pointer
+  BlobSizeFn = proc(self: pointer): uint64
+
+# ---------------------------------------------------------------------------
+# Импорт DLL
+# ---------------------------------------------------------------------------
+
+proc d3d11CreateDevice(adapter: pointer, driverType: int32, software: pointer,
+                       flags: uint32, featureLevels: pointer,
+                       featureLevelCount: uint32, sdkVersion: uint32,
+                       device: var pointer, featureLevel: ptr uint32,
+                       context: var pointer): int32
+  {.dynlib: "d3d11", importc: "D3D11CreateDevice", stdcall.}
+
+proc d3d11CreateDeviceAndSwapChain(adapter: pointer, driverType: int32,
+                                   software: pointer, flags: uint32,
+                                   featureLevels: pointer,
+                                   featureLevelCount: uint32,
+                                   sdkVersion: uint32, swapDesc: pointer,
+                                   swapChain: var pointer, device: var pointer,
+                                   featureLevel: ptr uint32,
+                                   context: var pointer): int32
+  {.dynlib: "d3d11", importc: "D3D11CreateDeviceAndSwapChain", stdcall.}
+
+proc d3dCompile(source: pointer, sourceSize: uint64, sourceName: pointer,
+                defines: pointer, includeHandler: pointer, entry: pointer,
+                target: pointer, flags1: uint32, flags2: uint32,
+                code: var pointer, errors: var pointer): int32
+  {.dynlib: "d3dcompiler_47", importc: "D3DCompile", stdcall.}
+
+# ---------------------------------------------------------------------------
+# Состояние бэкенда
+# ---------------------------------------------------------------------------
+
+type
+  D3dTextureSlot = object
+    alive: bool
+    com: pointer
+    rtv: pointer
+    srv: pointer
+    dsv: pointer
+    width: int32
+    height: int32
+    format: TextureFormat
+    samples: int32
+    renderTarget: bool
+    sampled: bool
+    depthStencil: bool
+    isBackbuffer: bool
+    bytes: int
+
+  D3dBufferSlot = object
+    alive: bool
+    com: pointer
+    size: int
+    kind: BufferKind
+    usage: BufferUsage
+
+  D3dSamplerSlot = object
+    alive: bool
+    com: pointer
+
+  D3dShaderSlot = object
+    alive: bool
+    stage: ShaderStage
+    codeBytes: int
+    com: pointer
+    code: Seq[byte]
+
+  D3dPipelineSlot = object
+    alive: bool
+    vs: pointer
+    ps: pointer
+    layout: pointer
+    raster: pointer
+    depthState: pointer
+    topology: uint32
+    depthEnabled: bool
+
+  D3dState = object
+    alloc: Allocator
+    options: DeviceOptions
+    device: pointer
+    context: pointer
+    swapchain: pointer
+    width: int32
+    height: int32
+    featureLevel: int32
+    textures: Seq[D3dTextureSlot]
+    buffers: Seq[D3dBufferSlot]
+    samplers: Seq[D3dSamplerSlot]
+    shaders: Seq[D3dShaderSlot]
+    pipelines: Seq[D3dPipelineSlot]
+    backbuffer: Texture
+    depthTexture: Texture
+    rtvArray: pointer
+    vpArray: pointer
+    rectArray: pointer
+    strideArray: pointer
+    offsetArray: pointer
+    viewArray: pointer
+    samplerArray: pointer
+    cbArray: pointer
+    constantBuffer: pointer
+    constantSize: int
+    frames: int
+
+# ---------------------------------------------------------------------------
+# Помощники
+# ---------------------------------------------------------------------------
+
+proc slotOf(obj: pointer, index: int): pointer =
+  let vtbl = cast[ptr pointer](obj)[]
+  return ptrAt[pointer](vtbl, index)
+
+proc releaseCom(obj: pointer): void =
+  if obj != nullPointer():
+    let fn = cast[ReleaseFn](slotOf(obj, SlotRelease))
+    discard fn(obj)
+
+proc dxgiOf(format: TextureFormat): uint32 =
+  if format == tfBGRA8:
+    return uint32(DxgiBgra8)
+  if format == tfRGBA8Srgb:
+    return uint32(DxgiRgba8Srgb)
+  if format == tfDepth32:
+    return uint32(DxgiDepth32)
+  if format == tfDepth24Stencil8:
+    return uint32(DxgiDepth24S8)
+  return uint32(DxgiRgba8)
+
+proc vertexFormatOf(format: VertexFormat): uint32 =
+  if format == vfFloat1:
+    return uint32(FmtR32Float)
+  if format == vfFloat2:
+    return uint32(FmtR32G32Float)
+  if format == vfFloat3:
+    return uint32(FmtR32G32B32Float)
+  return uint32(FmtR32G32B32A32Float)
+
+proc topologyOf(topology: PrimitiveTopology): uint32 =
+  if topology == ptPointList:
+    return uint32(1)
+  if topology == ptLineList:
+    return uint32(2)
+  if topology == ptTriangleStrip:
+    return uint32(5)
+  if topology == ptPatchList:
+    return uint32(33)
+  return uint32(4)
+
+proc cullOf(cull: CullMode): uint32 =
+  if cull == cmNone:
+    return uint32(1)
+  if cull == cmFront:
+    return uint32(2)
+  return uint32(3)
+
+proc compareOf(op: CompareOp): uint32 =
+  if op == coNever:
+    return uint32(1)
+  if op == coLess:
+    return uint32(2)
+  if op == coEqual:
+    return uint32(3)
+  if op == coLessEqual:
+    return uint32(4)
+  if op == coGreater:
+    return uint32(5)
+  if op == coNotEqual:
+    return uint32(6)
+  if op == coGreaterEqual:
+    return uint32(7)
+  return uint32(8)
+
+proc bindOfKind(kind: BufferKind): uint32 =
+  if kind == bkVertex:
+    return BindVertexBuffer
+  if kind == bkIndex:
+    return BindIndexBuffer
+  return BindConstantBuffer
+
+proc iidTexture2D(): Iid =
+  ## IID_ID3D11Texture2D: {6f15aaf2-d208-4e89-9ab4-489535d34f9c}.
+  return Iid(data1: 0x6f15aaf2, data2: 0xd208, data3: 0x4e89,
+             data4: [byte(0x9a), byte(0xb4), byte(0x48), byte(0x95),
+                     byte(0x35), byte(0xd3), byte(0x4f), byte(0x9c)])
+
+proc d3dFindTexture(st: ptr D3dState, id: int32): int =
+  if id < 0 or int(id) >= st.textures.len:
+    return 0 - 1
+  let slot = st.textures.get(int(id))
+  if not slot.alive:
+    return 0 - 1
+  return int(id)
+
+proc d3dFindBuffer(st: ptr D3dState, id: int32): int =
+  if id < 0 or int(id) >= st.buffers.len:
+    return 0 - 1
+  let slot = st.buffers.get(int(id))
+  if not slot.alive:
+    return 0 - 1
+  return int(id)
+
+# ---------------------------------------------------------------------------
+# Создание целей
+# ---------------------------------------------------------------------------
+
+proc addTextureSlot(st: ptr D3dState, texture: Texture,
+                    com: pointer): !int32 =
+  ## Регистрирует текстуру, создаёт SRV (если нужен) и RTV (если цель).
+  var srv = nullPointer()
+  if texture.sampled:
+    let createSrv = cast[CreateViewFn](slotOf(st.device, SlotDevCreateSrv))
+    let hrSrv = createSrv(st.device, com, nullPointer(), srv)
+    if hrSrv != 0:
+      try fail[void](error.Invalid, "D3D11: не создалось представление ресурса")
+  var rtv = nullPointer()
+  if texture.renderTarget:
+    let createRtv = cast[CreateViewFn](slotOf(st.device, SlotDevCreateRtv))
+    let hrRtv = createRtv(st.device, com, nullPointer(), rtv)
+    if hrRtv != 0:
+      releaseCom(srv)
+      try fail[void](error.Invalid, "D3D11: не создалось представление цели")
+  var dsv = nullPointer()
+  if texture.depthStencil:
+    let createDsv = cast[CreateViewFn](slotOf(st.device, SlotDevCreateDsv))
+    let hrDsv = createDsv(st.device, com, nullPointer(), dsv)
+    if hrDsv != 0:
+      releaseCom(srv)
+      releaseCom(rtv)
+      try fail[void](error.Invalid, "D3D11: не создалось представление глубины")
+  let bpp = formatBytes(texture.format)
+  var slot = D3dTextureSlot(alive: true, com: com, rtv: rtv, srv: srv, dsv: dsv,
+                            width: texture.width, height: texture.height,
+                            format: texture.format,
+                            samples: int32(normalizeSamples(int(texture.samples))),
+                            renderTarget: texture.renderTarget,
+                            sampled: texture.sampled,
+                            depthStencil: texture.depthStencil,
+                            isBackbuffer: texture.isBackbuffer,
+                            bytes: int(texture.width) * int(texture.height) * bpp
+                                   * normalizeSamples(int(texture.samples)))
+  try st.textures.add(slot)
+  return int32(st.textures.len - 1)
+
+proc d3dCreateTargets(st: ptr D3dState): !void =
+  ## Создаёт буфер обмена (swapchain или обычная текстура) и глубину.
+  var colorCom = nullPointer()
+  var colorTexture = Texture(width: st.width, height: st.height,
+                             format: tfRGBA8, renderTarget: true, mipLevels: 1,
+                             samples: 1, isBackbuffer: true)
+  if st.swapchain != nullPointer():
+    let getBuffer = cast[GetBufferFn](slotOf(st.swapchain, SlotSwapGetBuffer))
+    var iid = iidTexture2D()
+    let hr = getBuffer(st.swapchain, 0, cast[pointer](addr iid), colorCom)
+    if hr != 0:
+      try fail[void](error.Invalid, "D3D11: не получен буфер цепочки обмена")
+  else:
+    var desc = Tex2DDesc(width: uint32(st.width), height: uint32(st.height),
+                         mipLevels: 1, arraySize: 1, format: dxgiOf(tfRGBA8),
+                         sampleCount: 1, sampleQuality: 0, usage: UsageDefault,
+                         bindFlags: BindRenderTarget, cpuAccessFlags: 0,
+                         miscFlags: 0)
+    let createTex = cast[CreateTexture2DFn](slotOf(st.device,
+                                                  SlotDevCreateTexture2D))
+    let hrTex = createTex(st.device, addr desc, nullPointer(), colorCom)
+    if hrTex != 0:
+      try fail[void](error.Invalid, "D3D11: не создалась текстура цели")
+  let colorId = try addTextureSlot(st, colorTexture, colorCom)
+  st.backbuffer = Texture(dev: cast[pointer](st), id: colorId,
+                          width: st.width, height: st.height,
+                          format: tfRGBA8, renderTarget: true, mipLevels: 1,
+                          samples: 1, isBackbuffer: true)
+
+  var depthFormat = st.options.depthFormat
+  if not isDepthFormat(depthFormat):
+    depthFormat = tfDepth32
+  var depthDesc = Tex2DDesc(width: uint32(st.width), height: uint32(st.height),
+                            mipLevels: 1, arraySize: 1,
+                            format: dxgiOf(depthFormat), sampleCount: 1,
+                            sampleQuality: 0, usage: UsageDefault,
+                            bindFlags: BindDepthStencil, cpuAccessFlags: 0,
+                            miscFlags: 0)
+  var depthCom = nullPointer()
+  let createDepth = cast[CreateTexture2DFn](slotOf(st.device,
+                                                   SlotDevCreateTexture2D))
+  let hrDepth = createDepth(st.device, addr depthDesc, nullPointer(), depthCom)
+  if hrDepth != 0:
+    try fail[void](error.Invalid, "D3D11: не создалась текстура глубины")
+  var depthTexture = Texture(width: st.width, height: st.height,
+                             format: depthFormat, depthStencil: true,
+                             mipLevels: 1, samples: 1, isBackbuffer: true)
+  let depthId = try addTextureSlot(st, depthTexture, depthCom)
+  st.depthTexture = Texture(dev: cast[pointer](st), id: depthId,
+                            width: st.width, height: st.height,
+                            format: depthFormat, depthStencil: true,
+                            mipLevels: 1, samples: 1, isBackbuffer: true)
+
+proc d3dCreateConstantBuffer(st: ptr D3dState): !void =
+  var desc = BufferDesc(byteWidth: 256, usage: UsageDynamic,
+                        bindFlags: BindConstantBuffer, cpuAccessFlags: CpuWrite,
+                        miscFlags: 0, structureByteStride: 0)
+  let createBuffer = cast[CreateBufferFn](slotOf(st.device,
+                                                 SlotDevCreateBuffer))
+  let hr = createBuffer(st.device, addr desc, nullPointer(),
+                        st.constantBuffer)
+  if hr != 0:
+    try fail[void](error.Invalid, "D3D11: не создался константный буфер")
+  st.constantSize = 256
+
+# ---------------------------------------------------------------------------
+# Операции: жизненный цикл
+# ---------------------------------------------------------------------------
+
+proc d3dShutdown(ctx: pointer): void =
+  if ctx != nullPointer():
+    let st = cast[ptr D3dState](ctx)
+    var i = 0
+    while i < st.textures.len:
+      let slot = st.textures.get(i)
+      releaseCom(slot.dsv)
+      releaseCom(slot.srv)
+      releaseCom(slot.rtv)
+      releaseCom(slot.com)
+      i = i + 1
+    i = 0
+    while i < st.buffers.len:
+      let slot = st.buffers.get(i)
+      releaseCom(slot.com)
+      i = i + 1
+    i = 0
+    while i < st.samplers.len:
+      let slot = st.samplers.get(i)
+      releaseCom(slot.com)
+      i = i + 1
+    i = 0
+    while i < st.shaders.len:
+      let slot = st.shaders.get(i)
+      releaseCom(slot.com)
+      i = i + 1
+    i = 0
+    while i < st.pipelines.len:
+      let slot = st.pipelines.get(i)
+      releaseCom(slot.layout)
+      releaseCom(slot.raster)
+      releaseCom(slot.depthState)
+      i = i + 1
+    releaseCom(st.constantBuffer)
+    st.textures.destroy()
+    st.buffers.destroy()
+    st.samplers.destroy()
+    st.shaders.destroy()
+    st.pipelines.destroy()
+    if st.rtvArray != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](st.rtvArray), 8)
+    if st.vpArray != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](st.vpArray), 24)
+    if st.rectArray != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](st.rectArray), 16)
+    if st.strideArray != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](st.strideArray), 8)
+    if st.offsetArray != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](st.offsetArray), 8)
+    if st.viewArray != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](st.viewArray), 8)
+    if st.samplerArray != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](st.samplerArray), 8)
+    if st.cbArray != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](st.cbArray), 8)
+    releaseCom(st.swapchain)
+    releaseCom(st.context)
+    releaseCom(st.device)
+    let alloc = st.alloc
+    freeBytes(alloc, cast[ptr char](ctx), sizeof(D3dState))
+
+proc d3dResize(ctx: pointer, width: int32, height: int32): !void =
+  ## Пересоздаёт цели под новый размер; цепочка обмена меняет буферы.
+  let st = cast[ptr D3dState](ctx)
+  if width <= 0 or height <= 0:
+    try fail[void](error.Invalid, "D3D11: нулевой размер")
+  let oldIndex = st.backbuffer.id
+  if oldIndex >= 0:
+    var oldSlot = st.textures.get(int(oldIndex))
+    releaseCom(oldSlot.rtv)
+    releaseCom(oldSlot.srv)
+    releaseCom(oldSlot.com)
+    oldSlot.alive = false
+    st.textures.set(int(oldIndex), oldSlot)
+  let depthIndex = st.depthTexture.id
+  if depthIndex >= 0:
+    var depthSlot = st.textures.get(int(depthIndex))
+    releaseCom(depthSlot.dsv)
+    releaseCom(depthSlot.com)
+    depthSlot.alive = false
+    st.textures.set(int(depthIndex), depthSlot)
+  st.width = width
+  st.height = height
+  if st.swapchain != nullPointer():
+    let resizeFn = cast[ResizeBuffersFn](slotOf(st.swapchain,
+                                                SlotSwapResizeBuffers))
+    let hr = resizeFn(st.swapchain, 0, uint32(width), uint32(height), 0, 0)
+    if hr != 0:
+      try fail[void](error.Invalid, "D3D11: не удалось изменить буферы обмена")
+  try d3dCreateTargets(st)
+
+proc d3dBeginFrame(ctx: pointer): !Texture =
+  let st = cast[ptr D3dState](ctx)
+  if st.backbuffer.dev == nullPointer():
+    try fail[void](error.Invalid, "D3D11: буфер обмена не создан")
+  return st.backbuffer
+
+proc d3dFrameDepth(ctx: pointer): Texture =
+  let st = cast[ptr D3dState](ctx)
+  return st.depthTexture
+
+proc d3dEndFrame(ctx: pointer, params: PresentParams): !void =
+  ## Показывает кадр, если есть цепочка обмена.
+  discard params
+  let st = cast[ptr D3dState](ctx)
+  st.frames = st.frames + 1
+  if st.swapchain != nullPointer():
+    let present = cast[PresentFn](slotOf(st.swapchain, SlotSwapPresent))
+    let hr = present(st.swapchain, 1, 0)
+    # DXGI_STATUS_OCCLUDED (0x087A0001) — не ошибка: окно перекрыто или
+    # свёрнуто, кадр просто не показан.
+    if hr != 0 and hr != 0x087A0001:
+      try fail[void](error.Invalid, "D3D11: Present вернул ошибку")
+
+proc d3dFlushCommands(ctx: pointer): void =
+  discard ctx
+
+# ---------------------------------------------------------------------------
+# Операции: ресурсы
+# ---------------------------------------------------------------------------
+
+proc d3dCreateBuffer(ctx: pointer, buffer: var Buffer, data: pointer,
+                     size: int, usage: BufferUsage): !void =
+  let st = cast[ptr D3dState](ctx)
+  if size <= 0:
+    try fail[void](error.Invalid, "D3D11: нулевой размер буфера")
+  var d3dUsage = UsageDefault
+  var cpuFlags = uint32(0)
+  if usage == buDynamic:
+    d3dUsage = UsageDynamic
+    cpuFlags = CpuWrite
+  var desc = BufferDesc(byteWidth: uint32(size), usage: d3dUsage,
+                        bindFlags: bindOfKind(buffer.kind),
+                        cpuAccessFlags: cpuFlags, miscFlags: 0,
+                        structureByteStride: 0)
+  var initial = SubresourceData()
+  var initialPtr = nullPointer()
+  if data != nullPointer():
+    initial.sysMem = data
+    initial.sysMemPitch = uint32(size)
+    initial.sysMemSlicePitch = uint32(size)
+    initialPtr = cast[pointer](addr initial)
+  var com = nullPointer()
+  let createBuffer = cast[CreateBufferFn](slotOf(st.device,
+                                                 SlotDevCreateBuffer))
+  let hr = createBuffer(st.device, addr desc, initialPtr, com)
+  if hr != 0:
+    try fail[void](error.Invalid, "D3D11: не создался буфер")
+  var slot = D3dBufferSlot(alive: true, com: com, size: size,
+                           kind: buffer.kind, usage: usage)
+  try st.buffers.add(slot)
+  buffer.dev = cast[pointer](st)
+  buffer.id = int32(st.buffers.len - 1)
+
+proc d3dUpdateBuffer(ctx: pointer, buffer: Buffer, data: pointer, size: int,
+                     offset: int): !void =
+  let st = cast[ptr D3dState](ctx)
+  let index = d3dFindBuffer(st, buffer.id)
+  if index < 0:
+    try fail[void](error.Invalid, "D3D11: буфер не создан")
+  if data == nullPointer():
+    try fail[void](error.Invalid, "D3D11: нет данных для обновления")
+  if size <= 0 or offset < 0 or offset + size > buffer.size:
+    try fail[void](error.Invalid, "D3D11: диапазон за пределами буфера")
+  if buffer.usage != buDynamic:
+    try fail[void](error.Invalid, "D3D11: обновление статического буфера не портировано")
+  let bufferSlot = st.buffers.get(index)
+  let updateFn = cast[UpdateSubresourceFn](slotOf(st.context,
+                                                  SlotCtxUpdateSubresource))
+  updateFn(st.context, bufferSlot.com, 0, nullPointer(), data,
+           uint32(size), 0)
+
+proc d3dCreateTexture(ctx: pointer, texture: var Texture, data: pointer,
+                      rowPitch: int): !void =
+  let st = cast[ptr D3dState](ctx)
+  if texture.width <= 0 or texture.height <= 0:
+    try fail[void](error.Invalid, "D3D11: нулевой размер текстуры")
+  var bind = uint32(0)
+  if texture.renderTarget:
+    bind = bind + BindRenderTarget
+  if texture.sampled:
+    bind = bind + BindShaderResource
+  if texture.depthStencil:
+    bind = bind + BindDepthStencil
+  let bpp = formatBytes(texture.format)
+  var desc = Tex2DDesc(width: uint32(texture.width),
+                       height: uint32(texture.height),
+                       mipLevels: uint32(texture.mipLevels), arraySize: 1,
+                       format: dxgiOf(texture.format),
+                       sampleCount: uint32(normalizeSamples(int(texture.samples))),
+                       sampleQuality: 0, usage: UsageDefault, bindFlags: bind,
+                       cpuAccessFlags: 0, miscFlags: 0)
+  var initial = SubresourceData()
+  var initialPtr = nullPointer()
+  if data != nullPointer():
+    var pitch = rowPitch
+    if pitch <= 0:
+      pitch = int(texture.width) * bpp
+    initial.sysMem = data
+    initial.sysMemPitch = uint32(pitch)
+    initial.sysMemSlicePitch = uint32(pitch * int(texture.height))
+    initialPtr = cast[pointer](addr initial)
+  var com = nullPointer()
+  let createTex = cast[CreateTexture2DFn](slotOf(st.device,
+                                                SlotDevCreateTexture2D))
+  let hr = createTex(st.device, addr desc, initialPtr, com)
+  if hr != 0:
+    try fail[void](error.Invalid, "D3D11: не создалась текстура")
+  let id = try addTextureSlot(st, texture, com)
+  texture.dev = cast[pointer](st)
+  texture.id = id
+
+proc d3dUpdateTexture(ctx: pointer, texture: Texture, data: pointer,
+                      rowPitch: int): !void =
+  let st = cast[ptr D3dState](ctx)
+  let index = d3dFindTexture(st, texture.id)
+  if index < 0:
+    try fail[void](error.Invalid, "D3D11: текстура не создана")
+  if data == nullPointer():
+    try fail[void](error.Invalid, "D3D11: нет данных для обновления текстуры")
+  let bpp = formatBytes(texture.format)
+  var pitch = rowPitch
+  if pitch <= 0:
+    pitch = int(texture.width) * bpp
+  let textureSlot = st.textures.get(index)
+  let updateFn = cast[UpdateSubresourceFn](slotOf(st.context,
+                                                  SlotCtxUpdateSubresource))
+  updateFn(st.context, textureSlot.com, 0, nullPointer(), data, uint32(pitch),
+           uint32(pitch * int(texture.height)))
+
+proc d3dReadTexture(a: Allocator, ctx: pointer, texture: Texture): !Seq[byte] =
+  ## Читает цель через staging-текстуру: CopyResource, Map(READ), Unmap.
+  let st = cast[ptr D3dState](ctx)
+  let index = d3dFindTexture(st, texture.id)
+  if index < 0:
+    try fail[void](error.Invalid, "D3D11: текстура не создана")
+  let src = st.textures.get(index)
+  let bpp = formatBytes(src.format)
+  var desc = Tex2DDesc(width: uint32(src.width), height: uint32(src.height),
+                       mipLevels: 1, arraySize: 1, format: dxgiOf(src.format),
+                       sampleCount: 1, sampleQuality: 0, usage: UsageStaging,
+                       bindFlags: 0, cpuAccessFlags: CpuRead, miscFlags: 0)
+  var staging = nullPointer()
+  let createTex = cast[CreateTexture2DFn](slotOf(st.device,
+                                                SlotDevCreateTexture2D))
+  let hr = createTex(st.device, addr desc, nullPointer(), staging)
+  if hr != 0:
+    try fail[void](error.Invalid, "D3D11: не создалась staging-текстура")
+  let copyFn = cast[CopyResourceFn](slotOf(st.context, SlotCtxCopyResource))
+  copyFn(st.context, staging, src.com)
+  var mapped = MappedSubresource()
+  let mapFn = cast[MapFn](slotOf(st.context, SlotCtxMap))
+  let hrMap = mapFn(st.context, staging, 0, MapRead, 0, addr mapped)
+  if hrMap != 0:
+    releaseCom(staging)
+    try fail[void](error.Invalid, "D3D11: staging-текстура не отобразилась")
+  let rowBytes = src.width * int32(bpp)
+  var result = try newSeq[byte](a, int(rowBytes) * int(src.height))
+  let srcBytes = cast[ptr char](mapped.data)
+  var y = 0
+  while y < int(src.height):
+    var x = 0
+    while x < int(rowBytes):
+      let value = memByte(srcBytes, y * int(mapped.rowPitch) + x)
+      result.set(y * int(rowBytes) + x, value)
+      x = x + 1
+    y = y + 1
+  let unmapFn = cast[UnmapFn](slotOf(st.context, SlotCtxUnmap))
+  unmapFn(st.context, staging, 0)
+  releaseCom(staging)
+  return result
+
+proc d3dCreateSampler(ctx: pointer, sampler: var Sampler,
+                      desc: SamplerDesc): !void =
+  let st = cast[ptr D3dState](ctx)
+  var filter = uint32(0x15)
+  if desc.minFilter == fmNearest or desc.magFilter == fmNearest:
+    filter = uint32(0)
+  var addressU = uint32(1)
+  if desc.addressU == amClampToEdge:
+    addressU = uint32(3)
+  if desc.addressU == amMirror:
+    addressU = uint32(2)
+  var addressV = uint32(1)
+  if desc.addressV == amClampToEdge:
+    addressV = uint32(3)
+  if desc.addressV == amMirror:
+    addressV = uint32(2)
+  var cdesc = SamplerDescC(filter: filter, addressU: addressU,
+                           addressV: addressV, addressW: addressV,
+                           mipLodBias: desc.mipLodBias,
+                           maxAnisotropy: uint32(desc.maxAnisotropy),
+                           comparisonFunc: 0, borderColor0: 0.0,
+                           borderColor1: 0.0, borderColor2: 0.0,
+                           borderColor3: 0.0, minLod: 0.0, maxLod: 3.402823)
+  var com = nullPointer()
+  let createSampler = cast[CreateSamplerFn](slotOf(st.device,
+                                                   SlotDevCreateSampler))
+  let hr = createSampler(st.device, addr cdesc, com)
+  if hr != 0:
+    try fail[void](error.Invalid, "D3D11: не создался сэмплер")
+  try st.samplers.add(D3dSamplerSlot(alive: true, com: com))
+  sampler.dev = cast[pointer](st)
+  sampler.id = int32(st.samplers.len - 1)
+
+proc d3dCreateShader(ctx: pointer, shader: var Shader,
+                     code: ShaderCode): !void =
+  ## Компилирует HLSL в байткод и создаёт объект шейдера.
+  let st = cast[ptr D3dState](ctx)
+  if code.source.len == 0:
+    try fail[void](error.Invalid, "D3D11: пустой исходник шейдера")
+  var target = "ps_5_0"
+  if code.stage == ssVertex:
+    target = "vs_5_0"
+  var blob = nullPointer()
+  var errors = nullPointer()
+  let hr = d3dCompile(toCString(code.source), uint64(code.source.len),
+                      nullPointer(), nullPointer(), nullPointer(),
+                      toCString(code.entryPoint), toCString(target), 0, 0,
+                      blob, errors)
+  if hr != 0:
+    releaseCom(errors)
+    try fail[void](error.Invalid, "D3D11: шейдер не скомпилировался")
+  if blob == nullPointer():
+    try fail[void](error.Invalid, "D3D11: D3DCompile не вернул байткод")
+  let getBuffer = cast[BlobBufferFn](slotOf(blob, 3))
+  let getSize = cast[BlobSizeFn](slotOf(blob, 4))
+  let codePtr = getBuffer(blob)
+  let codeSize = int(getSize(blob))
+  var com = nullPointer()
+  if code.stage == ssVertex:
+    let createVs = cast[CreateShaderFn](slotOf(st.device,
+                                               SlotDevCreateVertexShader))
+    let hrVs = createVs(st.device, codePtr, uint64(codeSize), nullPointer(),
+                        com)
+    if hrVs != 0:
+      releaseCom(blob)
+      releaseCom(errors)
+      try fail[void](error.Invalid, "D3D11: не создался вершинный шейдер")
+  else:
+    let createPs = cast[CreateShaderFn](slotOf(st.device,
+                                               SlotDevCreatePixelShader))
+    let hrPs = createPs(st.device, codePtr, uint64(codeSize), nullPointer(),
+                        com)
+    if hrPs != 0:
+      releaseCom(blob)
+      releaseCom(errors)
+      try fail[void](error.Invalid, "D3D11: не создался пиксельный шейдер")
+  var slot = D3dShaderSlot(alive: true, stage: code.stage, codeBytes: codeSize,
+                           com: com)
+  slot.code = try newSeq[byte](st.alloc, codeSize)
+  let srcPtr = cast[ptr char](codePtr)
+  var i = 0
+  while i < codeSize:
+    slot.code.set(i, byte(memByte(srcPtr, i)))
+    i = i + 1
+  releaseCom(blob)
+  releaseCom(errors)
+  try st.shaders.add(slot)
+  shader.dev = cast[pointer](st)
+  shader.id = int32(st.shaders.len - 1)
+  shader.stage = code.stage
+
+proc d3dCreatePipeline(ctx: pointer, pipeline: var Pipeline,
+                       desc: PipelineDesc): !void =
+  ## Собирает input layout, состояния и связку шейдеров.
+  let st = cast[ptr D3dState](ctx)
+  if desc.vertexShader.id < 0 or int(desc.vertexShader.id) >= st.shaders.len:
+    try fail[void](error.Invalid, "D3D11: нет вершинного шейдера")
+  if desc.fragmentShader.id < 0 or int(desc.fragmentShader.id) >= st.shaders.len:
+    try fail[void](error.Invalid, "D3D11: нет пиксельного шейдера")
+  let vsSlot = st.shaders.get(int(desc.vertexShader.id))
+  let psSlot = st.shaders.get(int(desc.fragmentShader.id))
+  let count = desc.layout.attributes.len
+  var elements = nullPointer()
+  if count > 0:
+    let bytes = count * sizeof(InputElementDesc)
+    elements = cast[pointer](try allocZeroedBytes(st.alloc, bytes))
+    var i = 0
+    while i < count:
+      let attr = desc.layout.attributes.get(i)
+      var element = InputElementDesc()
+      element.semanticName = toCString(attr.semantic)
+      element.semanticIndex = uint32(attr.semanticIndex)
+      element.format = vertexFormatOf(attr.format)
+      element.inputSlot = uint32(attr.slot)
+      element.alignedByteOffset = uint32(attr.offset)
+      if attr.step == vsInstance:
+        element.inputSlotClass = uint32(1)
+        element.instanceDataStepRate = uint32(1)
+      ptrSet[InputElementDesc](elements, i, element)
+      i = i + 1
+  var layout = nullPointer()
+  if count > 0:
+    let createLayout = cast[CreateInputLayoutFn](slotOf(st.device,
+                                                        SlotDevCreateInputLayout))
+    var bytesPtr = nullPointer()
+    if vsSlot.code.len > 0:
+      let slice = vsSlot.code.asSlice()
+      bytesPtr = cast[pointer](slice.data)
+    let hrLayout = createLayout(st.device, elements, uint32(count), bytesPtr,
+                                uint64(vsSlot.code.len), layout)
+    if elements != nullPointer():
+      freeBytes(st.alloc, cast[ptr char](elements),
+                count * sizeof(InputElementDesc))
+    if hrLayout != 0:
+      try fail[void](error.Invalid, "D3D11: не создался input layout")
+
+  var rasterDesc = RasterDesc(fillMode: uint32(3), cullMode: cullOf(desc.cull),
+                              frontCounterClockwise: 0, depthBias: 0,
+                              depthBiasClamp: 0.0, slopeScaledDepthBias: 0.0,
+                              depthClipEnable: 1, scissorEnable: 1,
+                              multisampleEnable: 0, antialiasedLineEnable: 0)
+  if desc.frontFace == ffCounterClockwise:
+    rasterDesc.frontCounterClockwise = 1
+  var raster = nullPointer()
+  let createRaster = cast[CreateRasterizerFn](slotOf(st.device,
+                                                     SlotDevCreateRasterizerState))
+  let hrRaster = createRaster(st.device, addr rasterDesc, raster)
+  if hrRaster != 0:
+    releaseCom(layout)
+    try fail[void](error.Invalid, "D3D11: не создалось состояние растеризатора")
+
+  var depthDesc = DepthStencilDesc()
+  depthDesc.depthEnable = 0
+  if desc.depthTest:
+    depthDesc.depthEnable = 1
+  depthDesc.depthWriteMask = uint32(0)
+  if desc.depthWrite:
+    depthDesc.depthWriteMask = uint32(1)
+  depthDesc.depthFunc = compareOf(desc.depthCompare)
+  depthDesc.stencilEnable = 0
+  depthDesc.stencilReadMask = uint8(0)
+  depthDesc.stencilWriteMask = uint8(0)
+  depthDesc.front.stencilFailOp = uint32(1)
+  depthDesc.front.depthFailOp = uint32(1)
+  depthDesc.front.passOp = uint32(1)
+  depthDesc.front.comparisonFunc = uint32(8)
+  depthDesc.back.stencilFailOp = uint32(1)
+  depthDesc.back.depthFailOp = uint32(1)
+  depthDesc.back.passOp = uint32(1)
+  depthDesc.back.comparisonFunc = uint32(8)
+  var depthState = nullPointer()
+  let createDepth = cast[CreateDepthStateFn](slotOf(st.device,
+                                                    SlotDevCreateDepthStencilState))
+  let hrDepth = createDepth(st.device, addr depthDesc, depthState)
+  if hrDepth != 0:
+    releaseCom(layout)
+    releaseCom(raster)
+    try fail[void](error.Invalid, "D3D11: не создалось состояние глубины")
+
+  var slot = D3dPipelineSlot(alive: true, vs: vsSlot.com, ps: psSlot.com,
+                             layout: layout, raster: raster,
+                             depthState: depthState,
+                             topology: topologyOf(desc.topology),
+                             depthEnabled: desc.depthTest)
+  try st.pipelines.add(slot)
+  pipeline.dev = cast[pointer](st)
+  pipeline.id = int32(st.pipelines.len - 1)
+
+proc d3dDestroyBuffer(ctx: pointer, buffer: Buffer): void =
+  let st = cast[ptr D3dState](ctx)
+  let index = d3dFindBuffer(st, buffer.id)
+  if index >= 0:
+    var slot = st.buffers.get(index)
+    releaseCom(slot.com)
+    slot.alive = false
+    slot.com = nullPointer()
+    st.buffers.set(index, slot)
+
+proc d3dDestroyTexture(ctx: pointer, texture: Texture): void =
+  let st = cast[ptr D3dState](ctx)
+  let index = d3dFindTexture(st, texture.id)
+  if index >= 0:
+    var slot = st.textures.get(index)
+    if not slot.isBackbuffer:
+      releaseCom(slot.dsv)
+      releaseCom(slot.srv)
+      releaseCom(slot.rtv)
+      releaseCom(slot.com)
+      slot.alive = false
+      slot.com = nullPointer()
+      st.textures.set(index, slot)
+
+proc d3dDestroySampler(ctx: pointer, sampler: Sampler): void =
+  let st = cast[ptr D3dState](ctx)
+  if sampler.id >= 0 and int(sampler.id) < st.samplers.len:
+    var slot = st.samplers.get(int(sampler.id))
+    releaseCom(slot.com)
+    slot.alive = false
+    slot.com = nullPointer()
+    st.samplers.set(int(sampler.id), slot)
+
+proc d3dDestroyShader(ctx: pointer, shader: Shader): void =
+  let st = cast[ptr D3dState](ctx)
+  if shader.id >= 0 and int(shader.id) < st.shaders.len:
+    var slot = st.shaders.get(int(shader.id))
+    releaseCom(slot.com)
+    slot.alive = false
+    slot.com = nullPointer()
+    st.shaders.set(int(shader.id), slot)
+
+proc d3dDestroyPipeline(ctx: pointer, pipeline: Pipeline): void =
+  let st = cast[ptr D3dState](ctx)
+  if pipeline.id >= 0 and int(pipeline.id) < st.pipelines.len:
+    var slot = st.pipelines.get(int(pipeline.id))
+    releaseCom(slot.layout)
+    releaseCom(slot.raster)
+    releaseCom(slot.depthState)
+    slot.alive = false
+    st.pipelines.set(int(pipeline.id), slot)
+
+# ---------------------------------------------------------------------------
+# Операции: учёт памяти
+# ---------------------------------------------------------------------------
+
+proc d3dMemoryStats(ctx: pointer): MemoryStats =
+  let st = cast[ptr D3dState](ctx)
+  var stats = MemoryStats()
+  var i = 0
+  while i < st.textures.len:
+    let slot = st.textures.get(i)
+    if slot.alive:
+      stats.textureCount = stats.textureCount + 1
+      stats.texturesBytes = stats.texturesBytes + slot.bytes
+      stats.objectCount = stats.objectCount + 1
+      if slot.rtv != nullPointer():
+        stats.viewCount = stats.viewCount + 1
+      if slot.srv != nullPointer():
+        stats.viewCount = stats.viewCount + 1
+      if slot.dsv != nullPointer():
+        stats.viewCount = stats.viewCount + 1
+    i = i + 1
+  i = 0
+  while i < st.buffers.len:
+    let slot = st.buffers.get(i)
+    if slot.alive:
+      stats.bufferCount = stats.bufferCount + 1
+      stats.buffersBytes = stats.buffersBytes + slot.size
+      stats.objectCount = stats.objectCount + 1
+    i = i + 1
+  i = 0
+  while i < st.shaders.len:
+    let slot = st.shaders.get(i)
+    if slot.alive:
+      stats.shaderCount = stats.shaderCount + 1
+      stats.shadersBytes = stats.shadersBytes + slot.codeBytes
+      stats.objectCount = stats.objectCount + 1
+    i = i + 1
+  i = 0
+  while i < st.samplers.len:
+    let slot = st.samplers.get(i)
+    if slot.alive:
+      stats.samplerCount = stats.samplerCount + 1
+      stats.objectCount = stats.objectCount + 1
+    i = i + 1
+  stats.totalBytes = stats.buffersBytes + stats.texturesBytes + stats.shadersBytes
+  return stats
+
+proc d3dLiveReport(ctx: pointer): !string =
+  discard ctx
+  return "D3D11: подробный отчёт живых объектов не портирован"
+
+proc d3dMemoryDebugEnabled(ctx: pointer): bool =
+  discard ctx
+  return false
+
+proc d3dVideoMemory(ctx: pointer): VideoMemoryInfo =
+  discard ctx
+  return VideoMemoryInfo(valid: false)
+
+# ---------------------------------------------------------------------------
+# Операции: исполнение команд
+# ---------------------------------------------------------------------------
+
+proc d3dExecute(ctx: pointer, cmd: Command, uniformBytes: pointer): !void =
+  let st = cast[ptr D3dState](ctx)
+
+  if cmd.kind == ckBeginRenderPass:
+    let colorIndex = d3dFindTexture(st, cmd.colorTarget.id)
+    if colorIndex < 0:
+      try fail[void](error.Invalid, "D3D11: цветовая цель не создана")
+    let colorSlot = st.textures.get(colorIndex)
+    if colorSlot.rtv == nullPointer():
+      try fail[void](error.Invalid, "D3D11: у цели нет представления")
+    var depthView = nullPointer()
+    let depthIndex = d3dFindTexture(st, cmd.depthTarget.id)
+    if depthIndex >= 0:
+      let depthSlot = st.textures.get(depthIndex)
+      depthView = depthSlot.dsv
+    ptrSet[pointer](st.rtvArray, 0, colorSlot.rtv)
+    let setTargets = cast[OMSetRenderTargetsFn](slotOf(st.context,
+                                                       SlotCtxOMSetRenderTargets))
+    setTargets(st.context, 1, st.rtvArray, depthView)
+    # У D3D11 пустые состояния по умолчанию: viewport (0,0,0,0) и scissor
+    # (0,0,0,0). Растеризатор включает scissor, поэтому без явных значений
+    # ни один фрагмент не проходит отсечение — кадр остаётся цветом очистки.
+    var vp = ViewportC(topLeftX: 0.0, topLeftY: 0.0,
+                       width: float32(colorSlot.width),
+                       height: float32(colorSlot.height), minDepth: 0.0,
+                       maxDepth: 1.0)
+    let setVp = cast[RSSetViewportsFn](slotOf(st.context, SlotCtxRSSetViewports))
+    setVp(st.context, 1, cast[pointer](addr vp))
+    var rect = RectC(left: 0, top: 0, right: colorSlot.width,
+                     bottom: colorSlot.height)
+    let setRects = cast[RSSetScissorRectsFn](slotOf(st.context,
+                                                   SlotCtxRSSetScissorRects))
+    setRects(st.context, 1, cast[pointer](addr rect))
+    if cmd.clearColorEnabled:
+      var color = [float32(cmd.clearColor.r), float32(cmd.clearColor.g),
+                   float32(cmd.clearColor.b), float32(cmd.clearColor.a)]
+      let clearFn = cast[ClearRtvFn](slotOf(st.context, SlotCtxClearRtv))
+      clearFn(st.context, colorSlot.rtv, cast[pointer](addr color[0]))
+    if cmd.clearDepthEnabled and depthView != nullPointer():
+      let clearDepthFn = cast[ClearDsvFn](slotOf(st.context, SlotCtxClearDsv))
+      clearDepthFn(st.context, depthView, ClearDepth, cmd.clearDepth,
+                   uint8(cmd.clearStencil))
+    return
+
+  if cmd.kind == ckEndRenderPass:
+    let setTargets = cast[OMSetRenderTargetsFn](slotOf(st.context,
+                                                       SlotCtxOMSetRenderTargets))
+    setTargets(st.context, 0, nullPointer(), nullPointer())
+    return
+
+  if cmd.kind == ckSetViewport:
+    var vp = ViewportC(topLeftX: cmd.viewport.x, topLeftY: cmd.viewport.y,
+                       width: cmd.viewport.width,
+                       height: cmd.viewport.height,
+                       minDepth: cmd.viewport.minDepth,
+                       maxDepth: cmd.viewport.maxDepth)
+    let setFn = cast[RSSetViewportsFn](slotOf(st.context, SlotCtxRSSetViewports))
+    setFn(st.context, 1, cast[pointer](addr vp))
+    return
+
+  if cmd.kind == ckSetScissor:
+    var rect = RectC(left: cmd.scissor.x, top: cmd.scissor.y,
+                     right: cmd.scissor.x + cmd.scissor.width,
+                     bottom: cmd.scissor.y + cmd.scissor.height)
+    let setFn = cast[RSSetScissorRectsFn](slotOf(st.context,
+                                                 SlotCtxRSSetScissorRects))
+    setFn(st.context, 1, cast[pointer](addr rect))
+    return
+
+  if cmd.kind == ckBindPipeline:
+    if cmd.pipeline.id < 0 or int(cmd.pipeline.id) >= st.pipelines.len:
+      try fail[void](error.Invalid, "D3D11: конвейер не создан")
+    let pipe = st.pipelines.get(int(cmd.pipeline.id))
+    if not pipe.alive:
+      try fail[void](error.Invalid, "D3D11: конвейер уничтожен")
+    let setVs = cast[SetShaderFn](slotOf(st.context, SlotCtxVSSetShader))
+    setVs(st.context, pipe.vs, nullPointer(), 0)
+    let setPs = cast[SetShaderFn](slotOf(st.context, SlotCtxPSSetShader))
+    setPs(st.context, pipe.ps, nullPointer(), 0)
+    let setLayout = cast[SetInputLayoutFn](slotOf(st.context,
+                                                  SlotCtxIASetInputLayout))
+    setLayout(st.context, pipe.layout)
+    let setTopo = cast[SetTopologyFn](slotOf(st.context,
+                                             SlotCtxIASetPrimitiveTopology))
+    setTopo(st.context, pipe.topology)
+    # Без явной привязки состояний D3D11 берёт значения по умолчанию: у
+    # растеризатора это отсечение задних граней с передней гранью по часовой
+    # стрелке. Наш входной layout и куб задают обход против часовой, поэтому
+    # умолчание отсекало бы видимые грани — состояния обязательны.
+    let setRaster = cast[RSSetStateFn](slotOf(st.context, SlotCtxRSSetState))
+    setRaster(st.context, pipe.raster)
+    let setDepth = cast[OMSetDepthStateFn](slotOf(st.context,
+                                                 SlotCtxOMSetDepthStencilState))
+    setDepth(st.context, pipe.depthState, 0)
+    return
+
+  if cmd.kind == ckBindVertexBuffer:
+    let index = d3dFindBuffer(st, cmd.buffer.id)
+    if index < 0:
+      try fail[void](error.Invalid, "D3D11: вершинный буфер не создан")
+    let bufferSlot = st.buffers.get(index)
+    ptrSet[pointer](st.viewArray, 0, bufferSlot.com)
+    ptrSet[uint32](st.strideArray, 0, uint32(cmd.buffer.stride))
+    ptrSet[uint32](st.offsetArray, 0, uint32(cmd.offset))
+    let setFn = cast[SetVertexBuffersFn](slotOf(st.context,
+                                                SlotCtxIASetVertexBuffers))
+    setFn(st.context, uint32(cmd.slot), 1, st.viewArray, st.strideArray,
+          st.offsetArray)
+    return
+
+  if cmd.kind == ckBindIndexBuffer:
+    let index = d3dFindBuffer(st, cmd.buffer.id)
+    if index < 0:
+      try fail[void](error.Invalid, "D3D11: индексный буфер не создан")
+    let bufferSlot = st.buffers.get(index)
+    let setFn = cast[SetIndexBufferFn](slotOf(st.context,
+                                              SlotCtxIASetIndexBuffer))
+    setFn(st.context, bufferSlot.com, uint32(42), uint32(cmd.offset))
+    return
+
+  if cmd.kind == ckSetUniform:
+    if uniformBytes == nullPointer():
+      try fail[void](error.Invalid, "D3D11: нет данных униформы")
+    var mapped = MappedSubresource()
+    let mapFn = cast[MapFn](slotOf(st.context, SlotCtxMap))
+    let hr = mapFn(st.context, st.constantBuffer, 0, MapWriteDiscard, 0,
+                   addr mapped)
+    if hr != 0:
+      try fail[void](error.Invalid, "D3D11: константный буфер не отобразился")
+    let dst = cast[ptr char](mapped.data)
+    let src = cast[ptr char](uniformBytes)
+    var i = 0
+    while i < cmd.uniformSize:
+      memSetByte(dst, i, memByte(src, cmd.uniformOffset + i))
+      i = i + 1
+    let unmapFn = cast[UnmapFn](slotOf(st.context, SlotCtxUnmap))
+    unmapFn(st.context, st.constantBuffer, 0)
+    ptrSet[pointer](st.cbArray, 0, st.constantBuffer)
+    let setFn = cast[SetConstantBuffersFn](slotOf(st.context,
+                                                  SlotCtxVSSetConstantBuffers))
+    setFn(st.context, 0, 1, st.cbArray)
+    return
+
+  if cmd.kind == ckSetTexture:
+    let index = d3dFindTexture(st, cmd.texture.id)
+    if index < 0:
+      try fail[void](error.Invalid, "D3D11: текстура не создана")
+    let textureSlot = st.textures.get(index)
+    if textureSlot.srv == nullPointer():
+      try fail[void](error.Invalid, "D3D11: у текстуры нет представления ресурса")
+    ptrSet[pointer](st.viewArray, 0, textureSlot.srv)
+    let setViews = cast[SetShaderResourcesFn](slotOf(st.context,
+                                                     SlotCtxPSSetShaderResources))
+    setViews(st.context, uint32(cmd.slot), 1, st.viewArray)
+    if cmd.sampler.id >= 0 and int(cmd.sampler.id) < st.samplers.len:
+      let samplerSlot = st.samplers.get(int(cmd.sampler.id))
+      ptrSet[pointer](st.samplerArray, 0, samplerSlot.com)
+      let setSamplers = cast[SetSamplersFn](slotOf(st.context,
+                                                   SlotCtxPSSetSamplers))
+      setSamplers(st.context, uint32(cmd.slot), 1, st.samplerArray)
+    return
+
+  if cmd.kind == ckDraw:
+    let drawFn = cast[DrawFn](slotOf(st.context, SlotCtxDraw))
+    drawFn(st.context, uint32(cmd.count), uint32(cmd.first))
+    return
+
+  if cmd.kind == ckDrawIndexed:
+    let drawFn = cast[DrawIndexedFn](slotOf(st.context, SlotCtxDrawIndexed))
+    drawFn(st.context, uint32(cmd.count), uint32(cmd.first),
+           int32(cmd.baseVertex))
+    return
+
+  if cmd.kind == ckResolve:
+    let srcIndex = d3dFindTexture(st, cmd.resolveSource.id)
+    let dstIndex = d3dFindTexture(st, cmd.resolveTarget.id)
+    if srcIndex < 0 or dstIndex < 0:
+      try fail[void](error.Invalid, "D3D11: resolve без текстур")
+    let srcTexture = st.textures.get(srcIndex)
+    let dstTexture = st.textures.get(dstIndex)
+    let copyFn = cast[CopyResourceFn](slotOf(st.context, SlotCtxCopyResource))
+    copyFn(st.context, dstTexture.com, srcTexture.com)
+    return
+  return
+
+# ---------------------------------------------------------------------------
+# Сборка бэкенда
+# ---------------------------------------------------------------------------
+
+proc d3d11Ops(): BackendOps =
+  return BackendOps(
+    shutdown: d3dShutdown,
+    resize: d3dResize,
+    beginFrame: d3dBeginFrame,
+    frameDepth: d3dFrameDepth,
+    endFrame: d3dEndFrame,
+    flushCommands: d3dFlushCommands,
+    createBuffer: d3dCreateBuffer,
+    updateBuffer: d3dUpdateBuffer,
+    createTexture: d3dCreateTexture,
+    updateTexture: d3dUpdateTexture,
+    readTexture: d3dReadTexture,
+    createSampler: d3dCreateSampler,
+    createShader: d3dCreateShader,
+    createPipeline: d3dCreatePipeline,
+    destroyBuffer: d3dDestroyBuffer,
+    destroyTexture: d3dDestroyTexture,
+    destroySampler: d3dDestroySampler,
+    destroyShader: d3dDestroyShader,
+    destroyPipeline: d3dDestroyPipeline,
+    memoryStats: d3dMemoryStats,
+    liveReport: d3dLiveReport,
+    memoryDebugEnabled: d3dMemoryDebugEnabled,
+    videoMemory: d3dVideoMemory,
+    execute: d3dExecute)
+
+proc newD3D11Backend*(a: Allocator, window: NativeWindow,
+                      options: DeviceOptions): !BackendDevice =
+  ## Создаёт устройство Direct3D 11.
+  ##
+  ## Если у окна есть HWND — создаётся цепочка обмена и `endFrame` показывает
+  ## кадр на экране. Без окна устройство работает в offscreen-режиме: кадр
+  ## остаётся в текстуре и читается `readTexture`.
+  if window.width <= 0 or window.height <= 0:
+    try fail[void](error.Invalid, "D3D11: нулевой размер окна")
+  var device = nullPointer()
+  var context = nullPointer()
+  var swapchain = nullPointer()
+  var level: uint32 = 0
+  if window.handle != nullPointer():
+    var desc = SwapChainDesc(width: uint32(window.width),
+                             height: uint32(window.height), refreshNum: 0,
+                             refreshDen: 0, format: dxgiOf(tfRGBA8),
+                             scanlineOrdering: 0, scaling: 0, sampleCount: 1,
+                             sampleQuality: 0,
+                             bufferUsage: DxgiUsageRenderTarget, bufferCount: 2,
+                             outputWindow: window.handle, windowed: 1,
+                             swapEffect: SwapEffectDiscard, flags: 0)
+    let hr = d3d11CreateDeviceAndSwapChain(nullPointer(), 1, nullPointer(), 0,
+                                           nullPointer(), 0, uint32(SdkVersion),
+                                           cast[pointer](addr desc), swapchain,
+                                           device, addr level, context)
+    if hr != 0:
+      try fail[void](error.Invalid, "D3D11: D3D11CreateDeviceAndSwapChain вернул ошибку")
+  else:
+    let hr = d3d11CreateDevice(nullPointer(), 1, nullPointer(), 0,
+                               nullPointer(), 0, uint32(SdkVersion), device,
+                               addr level, context)
+    if hr != 0:
+      try fail[void](error.Invalid, "D3D11: D3D11CreateDevice вернул ошибку")
+  if device == nullPointer() or context == nullPointer():
+    try fail[void](error.Invalid, "D3D11: устройство или контекст не созданы")
+  let memory = try allocZeroedBytes(a, sizeof(D3dState))
+  let st = cast[ptr D3dState](memory)
+  st.alloc = a
+  st.options = options
+  st.device = device
+  st.context = context
+  st.swapchain = swapchain
+  st.width = window.width
+  st.height = window.height
+  st.textures = try newSeq[D3dTextureSlot](a, 0)
+  st.buffers = try newSeq[D3dBufferSlot](a, 0)
+  st.samplers = try newSeq[D3dSamplerSlot](a, 0)
+  st.shaders = try newSeq[D3dShaderSlot](a, 0)
+  st.pipelines = try newSeq[D3dPipelineSlot](a, 0)
+  st.rtvArray = cast[pointer](try allocZeroedBytes(a, 8))
+  st.vpArray = cast[pointer](try allocZeroedBytes(a, 24))
+  st.rectArray = cast[pointer](try allocZeroedBytes(a, 16))
+  st.strideArray = cast[pointer](try allocZeroedBytes(a, 8))
+  st.offsetArray = cast[pointer](try allocZeroedBytes(a, 8))
+  st.viewArray = cast[pointer](try allocZeroedBytes(a, 8))
+  st.samplerArray = cast[pointer](try allocZeroedBytes(a, 8))
+  st.cbArray = cast[pointer](try allocZeroedBytes(a, 8))
+  try d3dCreateTargets(st)
+  try d3dCreateConstantBuffer(st)
+  let getLevel = cast[GetFeatureLevelFn](slotOf(device, SlotDevGetFeatureLevel))
+  st.featureLevel = getLevel(device)
+  let info = DeviceInfo(api: akDirect3D11, name: "Direct3D 11",
+                        apiVersion: "11.0", driverVersion: "driver")
+  return BackendDevice(api: akDirect3D11, info: info, width: window.width,
+                       height: window.height, ctx: cast[pointer](st),
+                       ops: d3d11Ops())

@@ -1,0 +1,567 @@
+{.profile: system.}
+
+# Comedia — общие типы публичного API.
+#
+# Порт `Graphics/Nimedia/src/gfx/types.nim` на Convulsions. Здесь нет ни одного
+# графического API: типы описывают то, с чем работает приложение — устройство,
+# буферы, текстуры, пайплайны, команды. Как это выглядит в конкретном API,
+# решает бэкенд.
+#
+# Что изменено при переносе (и почему — см. README):
+#   * `ref object` заменён на значение с идентификатором слота (`id`) и
+#     указателем на состояние устройства (`dev`): в языке нет GC и `ref`;
+#   * `set[TextureUsage]` заменён на три явных флага (`sampled`,
+#     `renderTarget`, `depthStencil`) — `set[enum]` в языке нет;
+#   * `raise newException(GraphicsError, ...)` заменён на `!T` + `fail`;
+#     текст ошибки всегда строковый литерал, значения в него не подставляются;
+#   * строковые значения enum (`akDirect3D11 = "Direct3D 11"`) заменены
+#     процедурой `apiName`;
+#   * `seq[byte]` униформы живёт не в команде, а в буфере команд: команда
+#     хранит смещение и размер (`uniformOffset`, `uniformSize`).
+
+import core/mem
+import core/seq
+
+# ---------------------------------------------------------------------------
+# Что и куда рисуем
+# ---------------------------------------------------------------------------
+
+type
+  ApiKind* = enum
+    ## Графический API. Три первых члена — как в Nimedia; `akReference` —
+    ## эталонный бэкенд порта, который исполняет команды на CPU.
+    akDirect3D11
+    akOpenGL
+    akVulkan
+    akReference
+
+  PresentMode* = enum
+    ## Как кадр попадает на экран.
+    pmFifo
+    pmMailbox
+    pmImmediate
+
+  TextureFormat* = enum
+    ## Формат пикселя текстуры.
+    tfRGBA8
+    tfBGRA8
+    tfRGBA8Srgb
+    tfDepth32
+    tfDepth24Stencil8
+
+  Color* = object
+    ## Цвет в линейном пространстве, компоненты 0..1.
+    r*: float32
+    g*: float32
+    b*: float32
+    a*: float32
+
+  ClearValue* = object
+    ## Значения очистки цели рендера.
+    color*: Color
+    depth*: float32
+    stencil*: uint32
+
+  Viewport* = object
+    ## Область вывода в пикселях цели рендера.
+    x*: float32
+    y*: float32
+    width*: float32
+    height*: float32
+    minDepth*: float32
+    maxDepth*: float32
+
+  ScissorRect* = object
+    ## Прямоугольник отсечения в пикселях цели рендера.
+    ##
+    ## В отличие от viewport, который задаёт преобразование координат,
+    ## scissor просто выбрасывает фрагменты за пределами прямоугольника.
+    x*: int32
+    y*: int32
+    width*: int32
+    height*: int32
+
+  NativeWindow* = object
+    ## Окно, в которое рисует устройство.
+    ##
+    ## Библиотека окон не создаёт: ей нужен только дескриптор окна (HWND) и,
+    ## для OpenGL на Windows, его DC.
+    handle*: pointer
+    hdc*: pointer
+    width*: int32
+    height*: int32
+
+  DeviceOptions* = object
+    ## Параметры создания устройства.
+    vsync*: bool
+    presentMode*: PresentMode
+    debugLayer*: bool
+    depthFormat*: TextureFormat
+    samples*: int
+
+# ---------------------------------------------------------------------------
+# Вершины
+# ---------------------------------------------------------------------------
+
+type
+  VertexFormat* = enum
+    ## Формат одного атрибута вершины.
+    vfFloat1
+    vfFloat2
+    vfFloat3
+    vfFloat4
+
+  VertexStep* = enum
+    ## Как часто атрибут читает новую запись буфера.
+    vsVertex
+    vsInstance
+
+  VertexAttribute* = object
+    ## Один атрибут вершины.
+    ##
+    ## `semantic` нужен Direct3D: входной layout сопоставляет элементы буфера
+    ## с семантиками HLSL. OpenGL и Vulkan используют номер атрибута в списке
+    ## как location, поэтому порядок атрибутов должен совпадать с шейдером.
+    semantic*: string
+    semanticIndex*: int32
+    format*: VertexFormat
+    offset*: int32
+    slot*: int32
+    step*: VertexStep
+
+  VertexLayout* = object
+    ## Раскладка записей вершинного и (необязательно) инстансного потоков.
+    ##
+    ## `instanceStride` == 0 означает, что слота инстансов нет.
+    ## `attributes` — владеющий Seq: `destroy()` освобождает его рекурсивно.
+    stride*: int32
+    instanceStride*: int32
+    attributes*: Seq[VertexAttribute]
+
+  PrimitiveTopology* = enum
+    ## Как вершины собираются в примитивы.
+    ptTriangleList
+    ptTriangleStrip
+    ptLineList
+    ptPointList
+    ptPatchList
+
+# ---------------------------------------------------------------------------
+# Состояние конвейера
+# ---------------------------------------------------------------------------
+
+type
+  CullMode* = enum
+    cmNone
+    cmBack
+    cmFront
+
+  FrontFace* = enum
+    ffCounterClockwise
+    ffClockwise
+
+  CompareOp* = enum
+    coNever
+    coLess
+    coEqual
+    coLessEqual
+    coGreater
+    coNotEqual
+    coGreaterEqual
+    coAlways
+
+  StencilOp* = enum
+    soKeep
+    soZero
+    soReplace
+    soIncrSat
+    soDecrSat
+    soInvert
+
+  StencilFaceState* = object
+    ## Состояние трафарета для одной стороны грани.
+    failOp*: StencilOp
+    depthFailOp*: StencilOp
+    passOp*: StencilOp
+    compare*: CompareOp
+
+  StencilState* = object
+    ## Состояние трафарета конвейера. Выключено по умолчанию.
+    enabled*: bool
+    front*: StencilFaceState
+    back*: StencilFaceState
+    readMask*: uint8
+    writeMask*: uint8
+
+  BlendMode* = enum
+    ## Режим смешивания цвета с уже нарисованным.
+    bmNone
+    bmAlpha
+    bmAdditive
+
+  FilterMode* = enum
+    fmNearest
+    fmLinear
+
+  AddressMode* = enum
+    amClampToEdge
+    amRepeat
+    amMirror
+
+  SamplerDesc* = object
+    ## Состояние выборки текстуры.
+    minFilter*: FilterMode
+    magFilter*: FilterMode
+    mipFilter*: FilterMode
+    addressU*: AddressMode
+    addressV*: AddressMode
+    addressW*: AddressMode
+    maxAnisotropy*: int
+    mipLodBias*: float32
+
+# ---------------------------------------------------------------------------
+# Ресурсы: значение + идентификатор слота
+# ---------------------------------------------------------------------------
+
+type
+  BufferKind* = enum
+    ## Назначение буфера.
+    bkVertex
+    bkIndex
+    bkUniform
+
+  BufferUsage* = enum
+    ## Как часто содержимое буфера меняется.
+    buStatic
+    buDynamic
+
+  ShaderStage* = enum
+    ## Стадия конвейера, для которой компилируется шейдер.
+    ssVertex
+    ssFragment
+    ssGeometry
+    ssHull
+    ssDomain
+    ssCompute
+
+  Buffer* = object
+    ## Вершинный, индексный или униформ-буфер.
+    ##
+    ## `dev` — состояние устройства-владельца (сравнивается по адресу),
+    ## `id` — слот в таблице ресурсов бэкенда. Ноль в `dev` означает
+    ## «ресурс не создан».
+    dev*: pointer
+    id*: int32
+    kind*: BufferKind
+    usage*: BufferUsage
+    size*: int
+    stride*: int
+
+  Texture* = object
+    ## Двумерная текстура: цвет, глубина или цель рендера.
+    dev*: pointer
+    id*: int32
+    width*: int32
+    height*: int32
+    format*: TextureFormat
+    sampled*: bool
+      ## Текстура читается в шейдере.
+    renderTarget*: bool
+      ## Текстура используется как цветовая цель прохода.
+    depthStencil*: bool
+      ## Текстура используется как цель глубины и трафарета.
+    mipLevels*: int32
+    samples*: int32
+    isBackbuffer*: bool
+      ## Обёртка вокруг буфера обмена: не создаётся и не уничтожается
+      ## приложением вручную.
+
+  Sampler* = object
+    ## Состояние выборки текстуры.
+    dev*: pointer
+    id*: int32
+
+  Shader* = object
+    ## Скомпилированный шейдер.
+    dev*: pointer
+    id*: int32
+    stage*: ShaderStage
+
+  Pipeline* = object
+    ## Неизменяемый графический конвейер.
+    dev*: pointer
+    id*: int32
+
+  TextureDesc* = object
+    ## Описание создаваемой текстуры.
+    width*: int
+    height*: int
+    format*: TextureFormat
+    sampled*: bool
+    renderTarget*: bool
+    depthStencil*: bool
+    mipLevels*: int
+    samples*: int
+
+  PipelineDesc* = object
+    ## Полное состояние графического конвейера.
+    ##
+    ## Пайплайн неизменяем: чтобы рисовать иначе, создаётся другой пайплайн.
+    ## `layout` владеет `Seq[VertexAttribute]` — освобождать `destroy()`.
+    vertexShader*: Shader
+    fragmentShader*: Shader
+    hullShader*: Shader
+    domainShader*: Shader
+    layout*: VertexLayout
+    topology*: PrimitiveTopology
+    patchControlPoints*: int32
+    cull*: CullMode
+    frontFace*: FrontFace
+    depthTest*: bool
+    depthWrite*: bool
+    depthCompare*: CompareOp
+    blend*: BlendMode
+    colorFormat*: TextureFormat
+    depthFormat*: TextureFormat
+    sampleCount*: int32
+    stencil*: StencilState
+    stencilOnly*: bool
+
+  DeviceInfo* = object
+    ## Что за устройство получилось — для интерфейса и логов.
+    ##
+    ## Строки — литералы, поэтому `destroy()` для них не нужен.
+    api*: ApiKind
+    name*: string
+    apiVersion*: string
+    driverVersion*: string
+
+# ---------------------------------------------------------------------------
+# Команды
+# ---------------------------------------------------------------------------
+
+type
+  CommandKind* = enum
+    ## Тип записанной команды.
+    ckBeginRenderPass
+    ckEndRenderPass
+    ckSetViewport
+    ckSetScissor
+    ckBindPipeline
+    ckBindVertexBuffer
+    ckBindIndexBuffer
+    ckSetUniform
+    ckSetTexture
+    ckDraw
+    ckDrawIndexed
+    ckResolve
+
+  Command* = object
+    ## Одна команда командного буфера.
+    ##
+    ## Объект «плоский»: поля всех команд лежат рядом. Записей в кадре
+    ## десятки, поэтому экономить на вариантах незачем, зато запись остаётся
+    ## простой, а чтение — предсказуемым.
+    ##
+    ## Данные униформы в команде не хранятся: `uniformOffset` и `uniformSize`
+    ## указывают в байтовый буфер командного буфера (`CommandBuffer.uniforms`).
+    kind*: CommandKind
+    colorTarget*: Texture
+    depthTarget*: Texture
+    clearColor*: Color
+    clearDepth*: float32
+    clearStencil*: uint32
+    clearColorEnabled*: bool
+    clearDepthEnabled*: bool
+    clearStencilEnabled*: bool
+    stencilRef*: uint32
+    viewport*: Viewport
+    scissor*: ScissorRect
+    pipeline*: Pipeline
+    buffer*: Buffer
+    offset*: int
+    slot*: int32
+    texture*: Texture
+    sampler*: Sampler
+    uniformOffset*: int
+    uniformSize*: int
+    count*: int
+    first*: int
+    baseVertex*: int
+    instanceCount*: int
+    firstInstance*: int
+    resolveSource*: Texture
+    resolveTarget*: Texture
+
+# ---------------------------------------------------------------------------
+# Учёт памяти
+# ---------------------------------------------------------------------------
+
+type
+  MemoryStats* = object
+    ## Сводка памяти, занятой живыми объектами API.
+    ##
+    ## Байты считаются по описанию ресурса: буфер — его размер, текстура —
+    ## сумма по мипам с учётом числа выборок. Это оценка снизу: драйвер может
+    ## выделять больше.
+    totalBytes*: int
+    objectCount*: int
+    bufferCount*: int
+    buffersBytes*: int
+    textureCount*: int
+    texturesBytes*: int
+    shaderCount*: int
+    shadersBytes*: int
+    viewCount*: int
+    stateCount*: int
+    samplerCount*: int
+    swapchainBytes*: int
+
+  VideoMemoryInfo* = object
+    ## Сколько видеопамяти занято по данным драйвера.
+    budgetBytes*: uint64
+    usageBytes*: uint64
+    availableBytes*: uint64
+    reservationBytes*: uint64
+    valid*: bool
+
+  ProcessMemoryInfo* = object
+    ## Память самого процесса.
+    workingSet*: int
+    privateBytes*: int
+    peakWorkingSet*: int
+
+# ---------------------------------------------------------------------------
+# Имена и значения по умолчанию
+# ---------------------------------------------------------------------------
+
+proc apiName*(api: ApiKind): string =
+  ## Имя API для логов и заголовка окна.
+  ##
+  ## Заменяет строковые значения enum из Nim: в языке у члена enum нет
+  ## строкового значения.
+  case api:
+  of akDirect3D11:
+    return "Direct3D 11"
+  of akOpenGL:
+    return "OpenGL"
+  of akVulkan:
+    return "Vulkan"
+  of akReference:
+    return "Reference"
+  return "Unknown"
+
+proc defaultDeviceOptions*(): DeviceOptions =
+  ## Типичные параметры: вертикальная синхронизация, без отладки.
+  return DeviceOptions(vsync: true, presentMode: pmFifo, debugLayer: false,
+                       depthFormat: tfDepth32, samples: 0)
+
+proc defaultSamplerDesc*(): SamplerDesc =
+  ## Линейная фильтрация с повтором координат.
+  return SamplerDesc(minFilter: fmLinear, magFilter: fmLinear,
+                     mipFilter: fmLinear, addressU: amRepeat,
+                     addressV: amRepeat, addressW: amRepeat,
+                     maxAnisotropy: 1, mipLodBias: 0.0)
+
+proc defaultClearValue*(): ClearValue =
+  ## Тёмно-синий фон и самая дальняя глубина.
+  return ClearValue(color: Color(r: 0.07, g: 0.09, b: 0.13, a: 1.0),
+                    depth: 1.0, stencil: 0)
+
+proc rgba*(r: float32, g: float32, b: float32, a: float32): Color =
+  ## Короткая запись цвета.
+  return Color(r: r, g: g, b: b, a: a)
+
+proc rgb*(r: float32, g: float32, b: float32): Color =
+  ## Непрозрачный цвет.
+  return Color(r: r, g: g, b: b, a: 1.0)
+
+# ---------------------------------------------------------------------------
+# Форматы и выборки
+# ---------------------------------------------------------------------------
+
+proc formatBytes*(format: TextureFormat): int =
+  ## Размер одного пикселя в байтах.
+  case format:
+  of tfRGBA8:
+    return 4
+  of tfBGRA8:
+    return 4
+  of tfRGBA8Srgb:
+    return 4
+  of tfDepth32:
+    return 4
+  of tfDepth24Stencil8:
+    return 4
+  return 0
+
+proc isDepthFormat*(format: TextureFormat): bool =
+  ## Формат хранит глубину, а не цвет.
+  if format == tfDepth32:
+    return true
+  if format == tfDepth24Stencil8:
+    return true
+  return false
+
+proc hasStencil*(format: TextureFormat): bool =
+  ## У формата есть биты трафарета.
+  return format == tfDepth24Stencil8
+
+proc normalizeSamples*(samples: int): int =
+  ## Приводит число выборок к допустимому уровню: 1, 2, 4, 8 или 16.
+  ##
+  ## Ноль означает 1; иначе берётся ближайший уровень не меньше заданного.
+  if samples <= 1:
+    return 1
+  if samples <= 2:
+    return 2
+  if samples <= 4:
+    return 4
+  if samples <= 8:
+    return 8
+  return 16
+
+proc sampleCountOf*(desc: TextureDesc): int =
+  ## Сколько выборок у текстуры по её описанию.
+  return normalizeSamples(desc.samples)
+
+# ---------------------------------------------------------------------------
+# Проверки
+# ---------------------------------------------------------------------------
+
+proc checkSameDevice*(a: pointer, b: pointer): !void =
+  ## Ресурсы разных устройств нельзя смешивать.
+  ##
+  ## Проверка идёт до вызова бэкенда: у разных устройств отдельные таблицы
+  ## ресурсов, и перепутанный идентификатор слота дал бы чужой ресурс.
+  if a != b:
+    try fail[void](error.Invalid, "ресурс принадлежит другому устройству")
+  return
+
+proc requireResource*(dev: pointer, what: pointer): !void =
+  ## Ресурс должен быть создан: `dev` ненулевой.
+  if dev == nullPointer():
+    try fail[void](error.Invalid, "ресурс не создан")
+  discard what
+  return
+
+proc clearValueColor*(value: ClearValue): Color =
+  return value.color
+
+proc colorOf*(value: ClearValue): Color =
+  return value.color
+
+proc isBufferAlive*(buffer: Buffer): bool =
+  return buffer.dev != nullPointer() and buffer.id >= 0
+
+proc isTextureAlive*(texture: Texture): bool =
+  return texture.dev != nullPointer() and texture.id >= 0
+
+proc isSamplerAlive*(sampler: Sampler): bool =
+  return sampler.dev != nullPointer() and sampler.id >= 0
+
+proc isShaderAlive*(shader: Shader): bool =
+  return shader.dev != nullPointer() and shader.id >= 0
+
+proc isPipelineAlive*(pipeline: Pipeline): bool =
+  return pipeline.dev != nullPointer() and pipeline.id >= 0

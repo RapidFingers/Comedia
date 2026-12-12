@@ -1,0 +1,405 @@
+{.profile: system.}
+
+# Comedia — публичный API: устройство, ресурсы, кадр.
+#
+# Порт `Graphics/Nimedia/src/gfx/api.nim`. В Nim графический API выбирается
+# при компиляции (`-d:d3d11`), а `Device` — `ref object` с указателем на
+# состояние бэкенда. Здесь бэкенд выбирается аргументом `ApiKind`, `Device` —
+# значение с указателем на состояние бэкенда (`ctx`), а ошибки — `!T` вместо
+# исключений.
+#
+# Отличие в сигнатурах: в Nim ресурс знал своё устройство (`buffer.device`),
+# поэтому `updateBuffer(buffer, ...)` обходился одним аргументом. У значения
+# ресурса нет обратной ссылки на устройство (её негде хранить: `ref` в языке
+# нет), поэтому операции над уже созданным ресурсом принимают устройство
+# явно: `updateBuffer(device, buffer, ...)`. Создание ресурса и так знает
+# устройство.
+#
+# Слой проверок перенесён дословно: несовпадение форматов, отсутствие шейдера,
+# атрибуты без stride, мультисэмплинговая текстура как источник выборки — всё
+# это отвергается до вызова бэкенда, и именно поэтому проверки полезны.
+
+import core/mem
+import core/seq
+import comedia/types
+import comedia/backend
+import comedia/reference
+import comedia/d3d11
+
+# ---------------------------------------------------------------------------
+# Устройство
+# ---------------------------------------------------------------------------
+
+type
+  Device* = object
+    ## Устройство: владелец ресурсов и точка входа в API.
+    ##
+    ## `ctx` — состояние бэкенда; он же признак «то же устройство» у всех
+    ## ресурсов, созданных этим устройством.
+    api*: ApiKind
+    info*: DeviceInfo
+    options*: DeviceOptions
+    width*: int32
+    height*: int32
+    frameIndex*: int
+    backbuffer*: Texture
+      ## Текущая цель кадра. Меняется в `beginFrame`.
+    depthTarget*: Texture
+      ## Буфер глубины главной цели.
+    ctx*: pointer
+    ops*: BackendOps
+
+proc newDeviceAs*(a: Allocator, window: NativeWindow, options: DeviceOptions,
+                  api: ApiKind): !Device =
+  ## Создаёт устройство для окна под указанный API.
+  ##
+  ## Портирован только эталонный бэкенд (`akReference`). Для `akDirect3D11`,
+  ## `akOpenGL` и `akVulkan` — отказ: в языке 0.31 нет `{.dynlib.}` и загрузки
+  ## функций по адресу, а без них GPU-бэкенд не позвать. Внятный отказ лучше
+  ## устройства, которое «создалось, но не рисует».
+  if window.width <= 0 or window.height <= 0:
+    try fail[void](error.Invalid, "Nimedia: у окна нулевой размер")
+  if api == akOpenGL or api == akVulkan:
+    try fail[void](error.Invalid, "OpenGL и Vulkan не портированы: нужен SPIR-V и загрузчик драйвера")
+  var backend = BackendDevice()
+  if api == akDirect3D11:
+    backend = try newD3D11Backend(a, window, options)
+  else:
+    backend = try newReferenceBackend(a, window, options)
+  var device = Device(api: backend.api, info: backend.info, options: options,
+                      width: window.width, height: window.height,
+                      ctx: backend.ctx, ops: backend.ops)
+  let target = try device.ops.beginFrame(device.ctx)
+  device.backbuffer = target
+  device.depthTarget = device.ops.frameDepth(device.ctx)
+  device.frameIndex = 1
+  return device
+
+proc newDevice*(a: Allocator, window: NativeWindow,
+                options: DeviceOptions): !Device =
+  ## Создаёт устройство на эталонном бэкенде.
+  return newDeviceAs(a, window, options, akReference)
+
+proc requireDevice*(device: Device): !void =
+  ## Устройство должно быть создано: почти каждый вызов API начинается с
+  ## этой проверки, чтобы ошибка была внятной, а не падением.
+  if device.ctx == nullPointer():
+    try fail[void](error.Invalid, "Nimedia: устройство не создано")
+  return
+
+proc closeDevice*(device: var Device): void =
+  ## Освобождает все ресурсы API. Идемпотентно.
+  ##
+  ## Ресурсы приложение может не удалять: после закрытия устройства они не
+  ## нужны, а память освобождает `shutdown` бэкенда.
+  if not (device.ctx == nullPointer()):
+    device.ops.shutdown(device.ctx)
+    device.ctx = nullPointer()
+    device.backbuffer = Texture()
+    device.depthTarget = Texture()
+
+proc resizeDevice*(device: var Device, width: int32, height: int32): !void =
+  ## Пересоздаёт буферы обмена под новый размер окна.
+  try requireDevice(device)
+  if width <= 0 or height <= 0:
+    return
+  if width == device.width and height == device.height:
+    return
+  try device.ops.resize(device.ctx, width, height)
+  device.width = width
+  device.height = height
+  device.backbuffer = try device.ops.beginFrame(device.ctx)
+  device.depthTarget = device.ops.frameDepth(device.ctx)
+  return
+
+proc gpu*(device: Device): string =
+  ## Имя адаптера — для заголовка окна и логов.
+  return device.info.name
+
+proc apiNameOf*(device: Device): string =
+  ## Имя API, под которое создано устройство.
+  return apiName(device.api)
+
+proc checkDevice*(device: Device, resDev: pointer): !void =
+  ## Ресурс принадлежит этому устройству.
+  if resDev != device.ctx:
+    try fail[void](error.Invalid, "ресурс принадлежит другому устройству")
+  return
+
+# ---------------------------------------------------------------------------
+# Жизненный цикл кадра
+# ---------------------------------------------------------------------------
+
+proc beginFrame*(device: var Device): !Texture =
+  ## Начинает кадр и отдаёт текстуру, в которую рисует приложение.
+  try requireDevice(device)
+  let target = try device.ops.beginFrame(device.ctx)
+  device.backbuffer = target
+  device.depthTarget = device.ops.frameDepth(device.ctx)
+  device.frameIndex = device.frameIndex + 1
+  return target
+
+proc endFrame*(device: var Device): !void =
+  ## Показывает нарисованный кадр.
+  try requireDevice(device)
+  let params = PresentParams(vsync: device.options.vsync,
+                             mode: device.options.presentMode)
+  try device.ops.endFrame(device.ctx, params)
+  return
+
+# ---------------------------------------------------------------------------
+# Буферы
+# ---------------------------------------------------------------------------
+
+proc newBuffer*(device: Device, kind: BufferKind, usage: BufferUsage,
+                size: int, stride: int, data: pointer): !Buffer =
+  ## Создаёт буфер и, если передан `data`, загружает в него `size` байт.
+  ##
+  ## `size` для вершинного и индексного буфера считает приложение: библиотека
+  ## не знает, из чего состоит вершина. `stride` — размер одной вершины.
+  try requireDevice(device)
+  if size <= 0:
+    try fail[void](error.Invalid, "newBuffer: нулевой размер буфера")
+  var buffer = Buffer(dev: nullPointer(), id: int32(0 - 1), kind: kind, usage: usage,
+                      size: size, stride: stride)
+  try device.ops.createBuffer(device.ctx, buffer, data, size, usage)
+  return buffer
+
+proc updateBuffer*(device: Device, buffer: Buffer, data: pointer,
+                   size: int, offset: int): !void =
+  ## Переписывает часть буфера.
+  ##
+  ## Для буфера, созданного с `buDynamic`, драйвер не ждёт конца кадра;
+  ## для `buStatic` это дороже — обновляйте такие буферы редко.
+  try requireDevice(device)
+  try checkDevice(device, buffer.dev)
+  if not isBufferAlive(buffer):
+    try fail[void](error.Invalid, "updateBuffer: nil")
+  if size <= 0 or offset < 0 or offset + size > buffer.size:
+    try fail[void](error.Invalid, "updateBuffer: диапазон за пределами буфера")
+  try device.ops.updateBuffer(device.ctx, buffer, data, size, offset)
+  return
+
+proc destroyBuffer*(device: Device, buffer: var Buffer): void =
+  ## Освобождает буфер. После вызова `id` == -1; повторный вызов безопасен.
+  if not (buffer.dev == nullPointer() or buffer.id < 0):
+    device.ops.destroyBuffer(device.ctx, buffer)
+    buffer.id = int32(0 - 1)
+    buffer.dev = nullPointer()
+
+# ---------------------------------------------------------------------------
+# Текстуры
+# ---------------------------------------------------------------------------
+
+proc newTexture*(device: Device, desc: TextureDesc, data: pointer,
+                 rowPitch: int): !Texture =
+  ## Создаёт двумерную текстуру.
+  ##
+  ## `rowPitch` — сколько байт занимает одна строка пикселей в `data`. Ноль
+  ## означает плотную упаковку (`width` * размер пикселя).
+  try requireDevice(device)
+  if desc.width <= 0 or desc.height <= 0:
+    try fail[void](error.Invalid, "newTexture: нулевой размер текстуры")
+  if not desc.sampled and not desc.renderTarget and not desc.depthStencil:
+    try fail[void](error.Invalid, "newTexture: не задано назначение текстуры")
+  if desc.depthStencil and not isDepthFormat(desc.format):
+    try fail[void](error.Invalid, "newTexture: назначение tuDepthStencil требует формата глубины")
+  # Мультисэмплинговую текстуру нельзя читать в шейдере: у неё несколько
+  # значений на пиксель. Требовать её для выборки — ошибка на месте, а не
+  # молчаливая пустота в кадре.
+  if desc.samples > 1 and desc.sampled:
+    try fail[void](error.Invalid, "newTexture: мультисэмплинговая текстура не может быть источником выборки")
+  var levels = desc.mipLevels
+  if levels < 1:
+    levels = 1
+  var texture = Texture(dev: nullPointer(), id: int32(0 - 1), width: int32(desc.width),
+                        height: int32(desc.height), format: desc.format,
+                        sampled: desc.sampled, renderTarget: desc.renderTarget,
+                        depthStencil: desc.depthStencil, mipLevels: int32(levels),
+                        samples: int32(normalizeSamples(desc.samples)),
+                        isBackbuffer: false)
+  try device.ops.createTexture(device.ctx, texture, data, rowPitch)
+  return texture
+
+proc newColorTexture*(device: Device, width: int, height: int,
+                      format: TextureFormat): !Texture =
+  ## Цветовая цель рендера без выборки — самый частый случай.
+  let desc = TextureDesc(width: width, height: height, format: format,
+                         sampled: false, renderTarget: true,
+                         depthStencil: false, mipLevels: 1, samples: 1)
+  return newTexture(device, desc, nullPointer(), 0)
+
+proc newDepthTexture*(device: Device, width: int, height: int,
+                      format: TextureFormat): !Texture =
+  ## Цель глубины.
+  let desc = TextureDesc(width: width, height: height, format: format,
+                         sampled: false, renderTarget: false,
+                         depthStencil: true, mipLevels: 1, samples: 1)
+  return newTexture(device, desc, nullPointer(), 0)
+
+proc updateTexture*(device: Device, texture: Texture, data: pointer,
+                    rowPitch: int): !void =
+  ## Переписывает содержимое текстуры целиком.
+  try requireDevice(device)
+  try checkDevice(device, texture.dev)
+  if not isTextureAlive(texture):
+    try fail[void](error.Invalid, "updateTexture: nil")
+  try device.ops.updateTexture(device.ctx, texture, data, rowPitch)
+  return
+
+proc readTexture*(a: Allocator, device: Device, texture: Texture): !Seq[byte] =
+  ## Читает содержимое текстуры в память: ровно мип 0, плотная упаковка,
+  ## строки сверху вниз.
+  ##
+  ## Зачем это нужно, если библиотека рисует? Затем, что отладка растеризации
+  ## без обратного чтения невозможна: сравнить кадр с картинкой на CPU можно
+  ## только прочитав кадр. В обычном кадре метод не вызывается.
+  ##
+  ## Ограничения: мультисэмплинговую цель нужно сперва свести (`resolve`) в
+  ## обычную текстуру; глубину читать нельзя; мип-уровни не читаются.
+  try requireDevice(device)
+  if texture.dev == nullPointer():
+    try fail[void](error.Invalid, "readTexture: текстура не создана")
+  if texture.width <= 0 or texture.height <= 0:
+    try fail[void](error.Invalid, "readTexture: нулевой размер текстуры")
+  if texture.samples > 1:
+    try fail[void](error.Invalid, "readTexture: мультисэмплинговую текстуру нужно сначала свести resolve")
+  if isDepthFormat(texture.format):
+    try fail[void](error.Invalid, "readTexture: формат глубины не читается")
+  try checkDevice(device, texture.dev)
+  return device.ops.readTexture(a, device.ctx, texture)
+
+proc destroyTexture*(device: Device, texture: var Texture): void =
+  ## Освобождает текстуру. Буфер обмена не уничтожается вручную.
+  if not (texture.dev == nullPointer() or texture.id < 0 or texture.isBackbuffer):
+    device.ops.destroyTexture(device.ctx, texture)
+    texture.id = int32(0 - 1)
+    texture.dev = nullPointer()
+
+# ---------------------------------------------------------------------------
+# Сэмплеры, шейдеры, пайплайны
+# ---------------------------------------------------------------------------
+
+proc newSampler*(device: Device, desc: SamplerDesc): !Sampler =
+  ## Создаёт состояние выборки текстуры.
+  try requireDevice(device)
+  var sampler = Sampler(dev: nullPointer(), id: int32(0 - 1))
+  try device.ops.createSampler(device.ctx, sampler, desc)
+  return sampler
+
+proc destroySampler*(device: Device, sampler: var Sampler): void =
+  ## Освобождает состояние выборки.
+  if not (sampler.dev == nullPointer() or sampler.id < 0):
+    device.ops.destroySampler(device.ctx, sampler)
+    sampler.id = int32(0 - 1)
+    sampler.dev = nullPointer()
+
+proc newShader*(device: Device, stage: ShaderStage, source: string,
+                path: string, entryPoint: string,
+                spirv: Seq[uint32]): !Shader =
+  ## Компилирует шейдер.
+  ##
+  ## `source` — исходник HLSL (Direct3D 11) или GLSL (OpenGL). Vulkan
+  ## принимает только SPIR-V, поэтому для него в `spirv` передаётся готовый
+  ## модуль.
+  ##
+  ## У эталонного бэкенда компиляции нет: он проверяет, что исходник не пуст,
+  ## и учитывает его размер в сводке памяти. Это ровно та часть контракта,
+  ## которая проверяема без драйвера.
+  try requireDevice(device)
+  if source.len == 0 and spirv.len == 0:
+    try fail[void](error.Invalid, "newShader: пустой исходник шейдера")
+  var code = ShaderCode(stage: stage, source: source, path: path,
+                        entryPoint: entryPoint, spirv: spirv)
+  var shader = Shader(dev: nullPointer(), id: int32(0 - 1), stage: stage)
+  try device.ops.createShader(device.ctx, shader, code)
+  return shader
+
+proc newVertexShader*(device: Device, source: string): !Shader =
+  return newShader(device, ssVertex, source, "", "main", Seq[uint32]())
+
+proc newFragmentShader*(device: Device, source: string): !Shader =
+  return newShader(device, ssFragment, source, "", "main", Seq[uint32]())
+
+proc destroyShader*(device: Device, shader: var Shader): void =
+  ## Освобождает скомпилированный шейдер.
+  if not (shader.dev == nullPointer() or shader.id < 0):
+    device.ops.destroyShader(device.ctx, shader)
+    shader.id = int32(0 - 1)
+    shader.dev = nullPointer()
+
+proc newPipeline*(device: Device, desc: PipelineDesc): !Pipeline =
+  ## Собирает графический конвейер.
+  ##
+  ## Проверки здесь заменяют молчаливые ошибки драйвера: несовпадение
+  ## форматов или отсутствие шейдеров почти всегда означают пустой кадр, и
+  ## найти причину потом трудно.
+  try requireDevice(device)
+  if not isShaderAlive(desc.vertexShader):
+    try fail[void](error.Invalid, "newPipeline: нет вершинного шейдера")
+  if not isShaderAlive(desc.fragmentShader) and desc.topology != ptPointList:
+    try fail[void](error.Invalid, "newPipeline: нет фрагментного шейдера")
+  if isShaderAlive(desc.hullShader) != isShaderAlive(desc.domainShader):
+    try fail[void](error.Invalid, "newPipeline: тесселяция требует и hull-, и domain-шейдер")
+  try checkDevice(device, desc.vertexShader.dev)
+  # Нулевой stride допустим: конвейеру без вершинного буфера (вывод текстуры
+  # квадом, полноэкранный эффект) вершины не нужны — позиции считает шейдер из
+  # SV_VertexID.
+  if desc.layout.stride < 0:
+    try fail[void](error.Invalid, "newPipeline: отрицательный stride вершин")
+  let attributeCount = desc.layout.attributes.len
+  if desc.layout.stride == 0 and attributeCount > 0:
+    try fail[void](error.Invalid, "newPipeline: атрибуты вершин без stride")
+  var usesInstanceData = false
+  var i = 0
+  while i < attributeCount:
+    let attr = desc.layout.attributes.get(i)
+    if attr.slot < 0 or attr.slot > 1:
+      try fail[void](error.Invalid, "newPipeline: атрибут объявлен в слоте вне 0..1")
+    if attr.step == vsVertex and attr.slot != 0:
+      try fail[void](error.Invalid, "newPipeline: вершинный атрибут объявлен в слоте 1")
+    if attr.step == vsInstance and attr.slot != 1:
+      try fail[void](error.Invalid, "newPipeline: инстансный атрибут объявлен в слоте 0")
+    if attr.slot == 1:
+      usesInstanceData = true
+    i = i + 1
+  if usesInstanceData and desc.layout.instanceStride <= 0:
+    try fail[void](error.Invalid, "newPipeline: атрибуты слота 1 без instanceStride")
+  if not usesInstanceData and desc.layout.instanceStride > 0:
+    try fail[void](error.Invalid, "newPipeline: instanceStride задан, но слот 1 не читается")
+  if desc.sampleCount < 1:
+    try fail[void](error.Invalid, "newPipeline: sampleCount < 1")
+  var pipeline = Pipeline(dev: nullPointer(), id: int32(0 - 1))
+  try device.ops.createPipeline(device.ctx, pipeline, desc)
+  return pipeline
+
+proc destroyPipeline*(device: Device, pipeline: var Pipeline): void =
+  ## Освобождает конвейер.
+  if not (pipeline.dev == nullPointer() or pipeline.id < 0):
+    device.ops.destroyPipeline(device.ctx, pipeline)
+    pipeline.id = int32(0 - 1)
+    pipeline.dev = nullPointer()
+
+# ---------------------------------------------------------------------------
+# Память
+# ---------------------------------------------------------------------------
+
+proc memoryStats*(device: Device): MemoryStats =
+  ## Сводка памяти, занятой живыми объектами API.
+  ##
+  ## Учёт ведёт бэкенд при каждом создании и уничтожении ресурса: рост
+  ## `texturesBytes` или `objectCount` от кадра к кадру — первый признак
+  ## утечки.
+  return device.ops.memoryStats(device.ctx)
+
+proc memoryDebugEnabled*(device: Device): bool =
+  ## Доступен ли отчёт о живых объектах.
+  return device.ops.memoryDebugEnabled(device.ctx)
+
+proc liveObjectReport*(device: Device): !string =
+  ## Отчёт о всех живых объектах устройства.
+  return device.ops.liveReport(device.ctx)
+
+proc videoMemory*(device: Device): VideoMemoryInfo =
+  ## Сколько видеопамяти занято по данным драйвера.
+  return device.ops.videoMemory(device.ctx)

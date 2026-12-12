@@ -1,0 +1,320 @@
+{.profile: system.}
+
+# Comedia — запись и исполнение команд.
+#
+# Порт `Graphics/Nimedia/src/gfx/commands.nim`. `CommandBuffer` — обычный
+# список: запись команды ничего не вызывает в API. Поэтому кадр можно собирать
+# в нескольких потоках (каждый в своём буфере) и отдать на исполнение одним
+# `submit`; исполняет команды поток, который вызвал `submit`.
+#
+# Отличие от Nim: данные униформы копятся не в каждой команде (`seq[byte]` в
+# объекте команды), а в одном байтовом буфере `uniforms`; команда хранит
+# смещение и размер. Униформа, таким образом, лежит подряд, как в настоящем
+# командном буфере, и копирование объектов команд не тянет за собой память.
+
+import core/mem
+import core/seq
+import comedia/types
+import comedia/api
+
+type
+  CommandBuffer* = object
+    ## Список команд, записанный одним потоком и исполненный при `submit`.
+    ##
+    ## `commands` и `uniforms` — владеющие Seq: освобождаются
+    ## `destroyCommandBuffer`.
+    dev*: pointer
+    commands*: Seq[Command]
+    uniforms*: Seq[byte]
+    recording*: bool
+    drawCalls*: int
+    triangles*: int
+
+proc newCommandBuffer*(a: Allocator, device: Device): !CommandBuffer =
+  ## Создаёт пустой командный буфер.
+  try requireDevice(device)
+  var cb = CommandBuffer(dev: device.ctx, recording: true)
+  cb.commands = try newSeq[Command](a, 0)
+  cb.uniforms = try newSeq[byte](a, 0)
+  return cb
+
+proc clearCommands*(cb: var CommandBuffer): void =
+  ## Очищает записанные команды: буфер можно использовать в следующем кадре.
+  cb.commands.clear()
+  cb.uniforms.clear()
+  cb.recording = false
+  cb.drawCalls = 0
+  cb.triangles = 0
+
+proc destroyCommandBuffer*(cb: var CommandBuffer): void =
+  ## Освобождает память командного буфера.
+  cb.commands.destroy()
+  cb.uniforms.destroy()
+  cb.commands = Seq[Command]()
+  cb.uniforms = Seq[byte]()
+
+proc requireBuffer*(cb: CommandBuffer, what: string): !void =
+  ## Буфер существует и принадлежит тому же устройству.
+  if cb.dev == nullPointer():
+    try fail[void](error.Invalid, "CommandBuffer не создан")
+  discard what
+  return
+
+# ---------------------------------------------------------------------------
+# Цель рендера
+# ---------------------------------------------------------------------------
+
+proc beginPass*(cb: var CommandBuffer, color: Texture, depth: Texture,
+                clearColor: bool, clearDepth: bool, colorValue: Color,
+                depthValue: float32, clearStencil: bool,
+                stencilValue: uint32): !void =
+  ## Начинает проход рендера в текстуру `color`.
+  ##
+  ## `clearColor`/`clearDepth` очищают цели перед рисованием: обычно да, но
+  ## при рендере в текстуру поверх прошлого кадра (отражения, накопительные
+  ## эффекты) очистка не нужна.
+  if cb.dev == nullPointer():
+    try fail[void](error.Invalid, "beginPass: nil CommandBuffer")
+  if color.dev == nullPointer():
+    try fail[void](error.Invalid, "beginPass: нет цветовой цели")
+  try checkSameDevice(cb.dev, color.dev)
+  if depth.dev != nullPointer():
+    try checkSameDevice(cb.dev, depth.dev)
+    if not isDepthFormat(depth.format):
+      try fail[void](error.Invalid, "beginPass: цель глубины имеет цветовой формат")
+    if clearStencil and not hasStencil(depth.format):
+      try fail[void](error.Invalid, "beginPass: очистка трафарета при формате без трафарета")
+  var cmd = Command(kind: ckBeginRenderPass, colorTarget: color,
+                    depthTarget: depth, clearColorEnabled: clearColor,
+                    clearDepthEnabled: clearDepth,
+                    clearStencilEnabled: clearStencil, clearColor: colorValue,
+                    clearDepth: depthValue, clearStencil: stencilValue)
+  try cb.commands.add(cmd)
+  return
+
+proc beginPassSimple*(cb: var CommandBuffer, color: Texture, depth: Texture,
+                      colorValue: Color): !void =
+  ## Проход с очисткой цвета и глубины значениями по умолчанию.
+  try beginPass(cb, color, depth, true, true, colorValue, 1.0, false, 0)
+
+proc resolve*(cb: var CommandBuffer, source: Texture,
+              target: Texture): !void =
+  ## Сводит мультисэмплинговую цель в обычную текстуру.
+  ##
+  ## Вызывается после `endPass`: к этому моменту проход рендера закрыт, и
+  ## содержимое мультисэмплинговой цели готово. Без этого шага результат
+  ## мультисэмплингового рисования прочитать нельзя.
+  if cb.dev == nullPointer():
+    try fail[void](error.Invalid, "resolve: nil CommandBuffer")
+  if source.dev == nullPointer() or target.dev == nullPointer():
+    try fail[void](error.Invalid, "resolve: не заданы текстуры")
+  try checkSameDevice(cb.dev, source.dev)
+  try checkSameDevice(cb.dev, target.dev)
+  if source.samples <= 1:
+    try fail[void](error.Invalid, "resolve: источник не мультисэмплинговый")
+  if target.samples > 1:
+    try fail[void](error.Invalid, "resolve: цель должна быть обычной текстурой")
+  if source.width != target.width or source.height != target.height:
+    try fail[void](error.Invalid, "resolve: размеры источника и цели не совпадают")
+  if source.format != target.format:
+    try fail[void](error.Invalid, "resolve: форматы источника и цели не совпадают")
+  var cmd = Command(kind: ckResolve, resolveSource: source,
+                    resolveTarget: target)
+  try cb.commands.add(cmd)
+  return
+
+proc endPass*(cb: var CommandBuffer): !void =
+  ## Заканчивает проход рендера.
+  var cmd = Command(kind: ckEndRenderPass)
+  try cb.commands.add(cmd)
+
+# ---------------------------------------------------------------------------
+# Состояние
+# ---------------------------------------------------------------------------
+
+proc setViewport*(cb: var CommandBuffer, viewport: Viewport): !void =
+  ## Задаёт область вывода.
+  var cmd = Command(kind: ckSetViewport, viewport: viewport)
+  try cb.commands.add(cmd)
+
+proc setViewportFull*(cb: var CommandBuffer, width: int32,
+                      height: int32): !void =
+  ## Область вывода на всю цель рендера.
+  let viewport = Viewport(x: 0.0, y: 0.0, width: float32(width),
+                          height: float32(height), minDepth: 0.0,
+                          maxDepth: 1.0)
+  try setViewport(cb, viewport)
+
+proc setScissor*(cb: var CommandBuffer, rect: ScissorRect): !void =
+  ## Включает отсечение прямоугольником.
+  var cmd = Command(kind: ckSetScissor, scissor: rect)
+  try cb.commands.add(cmd)
+
+proc setScissorRect*(cb: var CommandBuffer, x: int32, y: int32, width: int32,
+                     height: int32): !void =
+  ## Отсечение прямоугольником в пикселях.
+  let rect = ScissorRect(x: x, y: y, width: width, height: height)
+  try setScissor(cb, rect)
+
+proc resetScissor*(cb: var CommandBuffer): !void =
+  ## Снимает отсечение: рисуется вся цель.
+  let rect = ScissorRect(x: 0, y: 0, width: int32(0 - 1), height: int32(0 - 1))
+  try setScissor(cb, rect)
+
+proc bindPipeline*(cb: var CommandBuffer, pipeline: Pipeline): !void =
+  ## Привязывает конвейер: шейдеры и состояние.
+  if not isPipelineAlive(pipeline):
+    try fail[void](error.Invalid, "bindPipeline: nil")
+  try checkSameDevice(cb.dev, pipeline.dev)
+  var cmd = Command(kind: ckBindPipeline, pipeline: pipeline)
+  try cb.commands.add(cmd)
+  return
+
+proc bindVertexBuffer*(cb: var CommandBuffer, buffer: Buffer, offset: int,
+                       slot: int32): !void =
+  ## Привязывает вершинный буфер к слоту.
+  ##
+  ## Слот 0 — геометрия, слот 1 — данные инстансов. Слоты независимы: у
+  ## каждого свой stride из раскладки пайплайна.
+  if not isBufferAlive(buffer):
+    try fail[void](error.Invalid, "bindVertexBuffer: nil")
+  if buffer.kind != bkVertex:
+    try fail[void](error.Invalid, "bindVertexBuffer: буфер не вершинный")
+  if slot < 0 or slot > 1:
+    try fail[void](error.Invalid, "bindVertexBuffer: слот — поддерживаются только 0 и 1")
+  try checkSameDevice(cb.dev, buffer.dev)
+  var cmd = Command(kind: ckBindVertexBuffer, buffer: buffer, offset: offset,
+                    slot: slot)
+  try cb.commands.add(cmd)
+  return
+
+proc bindIndexBuffer*(cb: var CommandBuffer, buffer: Buffer,
+                      offset: int): !void =
+  ## Привязывает индексный буфер.
+  if not isBufferAlive(buffer):
+    try fail[void](error.Invalid, "bindIndexBuffer: nil")
+  if buffer.kind != bkIndex:
+    try fail[void](error.Invalid, "bindIndexBuffer: буфер не индексный")
+  try checkSameDevice(cb.dev, buffer.dev)
+  var cmd = Command(kind: ckBindIndexBuffer, buffer: buffer, offset: offset)
+  try cb.commands.add(cmd)
+  return
+
+proc setUniform*(cb: var CommandBuffer, data: Seq[byte],
+                 slot: int32): !void =
+  ## Передаёт блок униформы.
+  ##
+  ## Данные копируются в буфер команд: приложение вправе сразу переиспользовать
+  ## свою память, а исполнение может произойти позже записи.
+  if cb.dev == nullPointer():
+    try fail[void](error.Invalid, "setUniform: nil")
+  if data.len == 0:
+    try fail[void](error.Invalid, "setUniform: пустой блок униформы")
+  if data.len % 16 != 0:
+    try fail[void](error.Invalid, "setUniform: размер блока должен быть кратен 16 байтам")
+  let offset = cb.uniforms.len
+  var i = 0
+  while i < data.len:
+    let value = data.get(i)
+    try cb.uniforms.add(value)
+    i = i + 1
+  var cmd = Command(kind: ckSetUniform, slot: slot, uniformOffset: offset,
+                    uniformSize: data.len)
+  try cb.commands.add(cmd)
+  return
+
+proc setTexture*(cb: var CommandBuffer, texture: Texture, sampler: Sampler,
+                 slot: int32): !void =
+  ## Привязывает текстуру и сэмплер к слоту.
+  if texture.dev == nullPointer() or sampler.dev == nullPointer():
+    try fail[void](error.Invalid, "setTexture: nil")
+  try checkSameDevice(cb.dev, texture.dev)
+  try checkSameDevice(cb.dev, sampler.dev)
+  var cmd = Command(kind: ckSetTexture, texture: texture, sampler: sampler,
+                    slot: slot)
+  try cb.commands.add(cmd)
+  return
+
+# ---------------------------------------------------------------------------
+# Рисование
+# ---------------------------------------------------------------------------
+
+proc draw*(cb: var CommandBuffer, vertexCount: int, firstVertex: int,
+           instanceCount: int, firstInstance: int): !void =
+  ## Рисует `vertexCount` вершин без индексного буфера.
+  ##
+  ## `instanceCount` > 1 включает инстансинг: геометрия рисуется столько раз,
+  ## сколько инстансов, и каждый берёт свои данные из слота 1. `firstInstance`
+  ## сдвигает индексацию этого потока, не трогая смещение вершин — так задаётся
+  ## сегмент инстансов, когда stride не кратен степени двойки.
+  if cb.dev == nullPointer():
+    try fail[void](error.Invalid, "draw: nil")
+  if instanceCount < 1:
+    try fail[void](error.Invalid, "draw: instanceCount < 1")
+  if firstInstance < 0:
+    try fail[void](error.Invalid, "draw: отрицательный firstInstance")
+  var cmd = Command(kind: ckDraw, count: vertexCount, first: firstVertex,
+                    instanceCount: instanceCount,
+                    firstInstance: firstInstance)
+  try cb.commands.add(cmd)
+  cb.drawCalls = cb.drawCalls + 1
+  cb.triangles = cb.triangles + vertexCount / 3
+  return
+
+proc drawInstanced*(cb: var CommandBuffer, vertexCount: int,
+                    instanceCount: int): !void =
+  ## Обычный рисования без смещений.
+  try draw(cb, vertexCount, 0, instanceCount, 0)
+
+proc drawIndexed*(cb: var CommandBuffer, indexCount: int, firstIndex: int,
+                  baseVertex: int, instanceCount: int,
+                  firstInstance: int): !void =
+  ## Рисует `indexCount` индексов из привязанного индексного буфера.
+  if cb.dev == nullPointer():
+    try fail[void](error.Invalid, "drawIndexed: nil")
+  if instanceCount < 1:
+    try fail[void](error.Invalid, "drawIndexed: instanceCount < 1")
+  if firstInstance < 0:
+    try fail[void](error.Invalid, "drawIndexed: отрицательный firstInstance")
+  var cmd = Command(kind: ckDrawIndexed, count: indexCount, first: firstIndex,
+                    baseVertex: baseVertex, instanceCount: instanceCount,
+                    firstInstance: firstInstance)
+  try cb.commands.add(cmd)
+  cb.drawCalls = cb.drawCalls + 1
+  cb.triangles = cb.triangles + indexCount / 3
+  return
+
+# ---------------------------------------------------------------------------
+# Исполнение
+# ---------------------------------------------------------------------------
+
+proc submit*(device: Device, cb: CommandBuffer): !void =
+  ## Исполняет команды буфера на устройстве.
+  ##
+  ## Порядок команд сохраняется; бэкенд вправе их откладывать, но не
+  ## переставлять.
+  try requireDevice(device)
+  if cb.dev == nullPointer():
+    return
+  try checkDevice(device, cb.dev)
+  # Байты униформы лежат подряд в `cb.uniforms`; бэкенду передаётся указатель
+  # на них и смещения берутся из команды, поэтому копировать блок в каждую
+  # команду не нужно.
+  let uniformSlice = cb.uniforms.asSlice()
+  var uniformPtr = nullPointer()
+  if uniformSlice.len > 0:
+    uniformPtr = cast[pointer](uniformSlice.data)
+  var i = 0
+  while i < cb.commands.len:
+    let cmd = cb.commands.get(i)
+    try device.ops.execute(device.ctx, cmd, uniformPtr)
+    i = i + 1
+  return
+
+proc commandCount*(cb: CommandBuffer): int =
+  ## Сколько команд записано.
+  return cb.commands.len
+
+proc commandAt*(cb: CommandBuffer, index: int): Command =
+  ## Команда по номеру — для проверок и отладки.
+  return cb.commands.get(index)

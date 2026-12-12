@@ -1,0 +1,727 @@
+{.profile: system.}
+
+# Comedia — эталонный бэкенд: исполняет команды на CPU.
+#
+# В Nimedia бэкендов три: Direct3D 11, OpenGL и Vulkan. Все три — FFI-слой:
+# COM-вызовы через vtable, загрузка функций по адресу, `{.dynlib.}` и
+# `{.stdcall.}`. В Convulsions 0.31 нет `{.dynlib.}`, поэтому GPU-бэкенды не
+# портированы (подробно — в README).
+#
+# Вместо них здесь четвёртый бэкенд того же контракта: `akReference`. Он
+# повторяет поведение остальных там, где оно наблюдаемо без драйвера:
+#   * хранит ресурсы в таблицах слотов и освобождает их по `destroy`;
+#   * очищает цветовую цель и глубину по `beginPass`;
+#   * сводит мультисэмплинговую цель в обычную текстуру по `resolve`;
+#   * считает вызовы рисования, треугольники, проходы и байты памяти;
+#   * отдаёт содержимое текстуры обратно (`readTexture`) — ровно то, чем
+#     в Nimedia проверяется кадр.
+#
+# Растеризации нет: треугольники не закрашиваются. Это не «недоделанный
+# D3D11», а другой бэкенд с честно другим поведением: он проверяет командный
+# слой, учёт ресурсов и переходы состояния, а не картинку.
+
+import core/mem
+import core/seq
+import comedia/types
+import comedia/backend
+
+# ---------------------------------------------------------------------------
+# Состояние
+# ---------------------------------------------------------------------------
+
+type
+  TextureSlot* = object
+    ## Текстура в таблице бэкенда.
+    alive*: bool
+    width*: int32
+    height*: int32
+    format*: TextureFormat
+    samples*: int32
+    mipLevels*: int32
+    pixels*: Seq[byte]
+      ## Мип 0, плотная упаковка, строки сверху вниз, с учётом выборок.
+
+  BufferSlot* = object
+    ## Буфер в таблице бэкенда.
+    alive*: bool
+    kind*: BufferKind
+    usage*: BufferUsage
+    size*: int
+    data*: Seq[byte]
+
+  SamplerSlot* = object
+    alive*: bool
+    desc*: SamplerDesc
+
+  ShaderSlot* = object
+    alive*: bool
+    stage*: ShaderStage
+    codeBytes*: int
+
+  PipelineSlot* = object
+    alive*: bool
+    topology*: PrimitiveTopology
+    depthTest*: bool
+    depthWrite*: bool
+    blend*: BlendMode
+
+  FrameStats* = object
+    ## Счётчики кадра — то, что приложение читает вместо картинки.
+    drawCalls*: int
+    triangles*: int
+    passes*: int
+    resolves*: int
+    uniformBlocks*: int
+    totalDrawCalls*: int
+    totalTriangles*: int
+
+  ReferenceState* = object
+    ## Всё состояние эталонного бэкенда. Живёт в памяти аллокатора, его адрес
+    ## лежит в `BackendDevice.ctx` и служит признаком «то же устройство».
+    alloc*: Allocator
+    options*: DeviceOptions
+    width*: int32
+    height*: int32
+    textures*: Seq[TextureSlot]
+    buffers*: Seq[BufferSlot]
+    samplers*: Seq[SamplerSlot]
+    shaders*: Seq[ShaderSlot]
+    pipelines*: Seq[PipelineSlot]
+    backbuffer*: Texture
+    depth*: Texture
+    stats*: FrameStats
+    frames*: int
+
+# ---------------------------------------------------------------------------
+# Пиксели
+# ---------------------------------------------------------------------------
+
+proc colorByte(value: float32): uint8 =
+  ## Компонента 0..1 в байт 0..255 с округлением.
+  var v = value
+  if v < 0.0:
+    v = 0.0
+  if v > 1.0:
+    v = 1.0
+  return uint8(v * 255.0 + 0.5)
+
+proc writeColor(pixels: var Seq[byte], offset: int, format: TextureFormat,
+                color: Color): !void =
+  ## Записывает цвет в четыре байта пикселя.
+  if formatBytes(format) != 4:
+    try fail[void](error.Invalid, "clear: цвет пишется только в 4-байтовый формат")
+  let r = colorByte(color.r)
+  let g = colorByte(color.g)
+  let b = colorByte(color.b)
+  let a = colorByte(color.a)
+  if format == tfBGRA8:
+    pixels.set(offset, b)
+    pixels.set(offset + 1, g)
+    pixels.set(offset + 2, r)
+    pixels.set(offset + 3, a)
+  else:
+    pixels.set(offset, r)
+    pixels.set(offset + 1, g)
+    pixels.set(offset + 2, b)
+    pixels.set(offset + 3, a)
+  return
+
+proc writeDepth(pixels: var Seq[byte], offset: int, format: TextureFormat,
+                depth: float32, stencil: uint32): void =
+  ## Записывает глубину (и трафарет) в пиксель.
+  if format == tfDepth32:
+    let bits = cast[uint32](depth)
+    pixels.set(offset, uint8(bits % 256))
+    pixels.set(offset + 1, uint8((bits / 256) % 256))
+    pixels.set(offset + 2, uint8((bits / 65536) % 256))
+    pixels.set(offset + 3, uint8((bits / 16777216) % 256))
+  else:
+    # tfDepth24Stencil8: 24 бита глубины в первых трёх байтах, трафарет — в
+    # четвёртом. Так же лежит D24S8 в памяти.
+    var scaled = depth
+    if scaled < 0.0:
+      scaled = 0.0
+    if scaled > 1.0:
+      scaled = 1.0
+    let d = uint32(scaled * 16777215.0)
+    pixels.set(offset, uint8(d % 256))
+    pixels.set(offset + 1, uint8((d / 256) % 256))
+    pixels.set(offset + 2, uint8((d / 65536) % 256))
+    pixels.set(offset + 3, uint8(stencil % 256))
+
+proc clearTextureSlot(slot: var TextureSlot, colorEnabled: bool, color: Color,
+                      depthEnabled: bool, depth: float32,
+                      stencilEnabled: bool, stencil: uint32): !void =
+  ## Очищает текстурный слот по команде начала прохода.
+  let bpp = formatBytes(slot.format)
+  let samples = normalizeSamples(int(slot.samples))
+  let perPixel = bpp * samples
+  var offset = 0
+  let total = slot.pixels.len
+  while offset + perPixel <= total:
+    if colorEnabled and not isDepthFormat(slot.format):
+      try writeColor(slot.pixels, offset, slot.format, color)
+    if depthEnabled and isDepthFormat(slot.format):
+      var st = 0
+      if stencilEnabled:
+        st = int(stencil)
+      writeDepth(slot.pixels, offset, slot.format, depth, uint32(st))
+    offset = offset + perPixel
+  return
+
+proc copyRows(dst: var Seq[byte], dstOffset: int, src: pointer,
+              width: int32, height: int32, bytesPerPixel: int, rowPitch: int,
+              samples: int): void =
+  ## Копирует плотные строки пикселей из памяти в слот.
+  if src != nullPointer():
+    let rowBytes = int(width) * bytesPerPixel * samples
+    var pitch = rowPitch
+    if pitch <= 0:
+      pitch = rowBytes
+    let srcBase = cast[ptr char](src)
+    var y = 0
+    while y < int(height):
+      var x = 0
+      while x < rowBytes:
+        let value = memByte(srcBase, y * pitch + x)
+        dst.set(dstOffset + y * rowBytes + x, value)
+        x = x + 1
+      y = y + 1
+
+# ---------------------------------------------------------------------------
+# Таблицы слотов
+# ---------------------------------------------------------------------------
+
+proc findTexture(st: ptr ReferenceState, id: int32): int =
+  ## Индекс живого слота текстуры или -1.
+  let count = st.textures.len
+  if id < 0 or int(id) >= count:
+    return 0 - 1
+  let slot = st.textures.get(int(id))
+  if not slot.alive:
+    return 0 - 1
+  return int(id)
+
+proc findBuffer(st: ptr ReferenceState, id: int32): int =
+  let count = st.buffers.len
+  if id < 0 or int(id) >= count:
+    return 0 - 1
+  let slot = st.buffers.get(int(id))
+  if not slot.alive:
+    return 0 - 1
+  return int(id)
+
+proc addTextureSlot(st: ptr ReferenceState, texture: Texture): !int32 =
+  ## Кладёт описание текстуры в таблицу и выделяет под неё память.
+  let bpp = formatBytes(texture.format)
+  if bpp <= 0:
+    try fail[void](error.Invalid, "текстура: неизвестный формат пикселя")
+  let samples = normalizeSamples(int(texture.samples))
+  let bytes = int(texture.width) * int(texture.height) * bpp * samples
+  var slot = TextureSlot(alive: true, width: texture.width,
+                         height: texture.height, format: texture.format,
+                         samples: int32(samples), mipLevels: texture.mipLevels)
+  slot.pixels = try newSeq[byte](st.alloc, bytes)
+  try st.textures.add(slot)
+  return int32(st.textures.len - 1)
+
+proc buildFrameTargets(st: ptr ReferenceState): !void =
+  ## Создаёт буфер обмена и буфер глубины под текущий размер устройства.
+  var color = Texture(width: st.width, height: st.height,
+                      format: tfRGBA8, renderTarget: true, mipLevels: 1,
+                      samples: 1, isBackbuffer: true)
+  let colorId = try addTextureSlot(st, color)
+  var depthFormat = st.options.depthFormat
+  if not isDepthFormat(depthFormat):
+    depthFormat = tfDepth32
+  var depth = Texture(width: st.width, height: st.height,
+                      format: depthFormat, depthStencil: true, mipLevels: 1,
+                      samples: 1, isBackbuffer: true)
+  let depthId = try addTextureSlot(st, depth)
+  st.backbuffer = Texture(dev: cast[pointer](st), id: colorId,
+                            width: st.width, height: st.height,
+                            format: tfRGBA8, renderTarget: true, mipLevels: 1,
+                            samples: 1, isBackbuffer: true)
+  st.depth = Texture(dev: cast[pointer](st), id: depthId,
+                       width: st.width, height: st.height,
+                       format: depthFormat, depthStencil: true, mipLevels: 1,
+                       samples: 1, isBackbuffer: true)
+  return
+
+# ---------------------------------------------------------------------------
+# Счётчики
+# ---------------------------------------------------------------------------
+
+proc bumpPass(st: ptr ReferenceState): void =
+  var stats = st.stats
+  stats.passes = stats.passes + 1
+  st.stats = stats
+
+proc bumpUniform(st: ptr ReferenceState): void =
+  var stats = st.stats
+  stats.uniformBlocks = stats.uniformBlocks + 1
+  st.stats = stats
+
+proc bumpDraw(st: ptr ReferenceState, triangles: int): void =
+  var stats = st.stats
+  stats.drawCalls = stats.drawCalls + 1
+  stats.triangles = stats.triangles + triangles
+  stats.totalDrawCalls = stats.totalDrawCalls + 1
+  stats.totalTriangles = stats.totalTriangles + triangles
+  st.stats = stats
+
+proc bumpResolve(st: ptr ReferenceState): void =
+  var stats = st.stats
+  stats.resolves = stats.resolves + 1
+  st.stats = stats
+
+proc trianglesOf(topology: PrimitiveTopology, vertices: int): int =
+  ## Сколько треугольников порождает вызов рисования.
+  if topology == ptTriangleList:
+    return vertices / 3
+  if topology == ptTriangleStrip:
+    if vertices < 3:
+      return 0
+    return vertices - 2
+  if topology == ptPatchList:
+    return vertices / 3
+  return 0
+
+# ---------------------------------------------------------------------------
+# Операции: жизненный цикл кадра
+# ---------------------------------------------------------------------------
+
+proc refShutdown(ctx: pointer): void =
+  ## Освобождает всё, что создал бэкенд. Идемпотентно.
+  if not (ctx == nullPointer()):
+    let st = cast[ptr ReferenceState](ctx)
+    st.textures.destroy()
+    st.buffers.destroy()
+    st.samplers.destroy()
+    st.shaders.destroy()
+    st.pipelines.destroy()
+    let alloc = st.alloc
+    freeBytes(alloc, cast[ptr char](ctx), sizeof(ReferenceState))
+
+proc refResize(ctx: pointer, width: int32, height: int32): !void =
+  ## Пересоздаёт буферы обмена под новый размер окна.
+  if width <= 0 or height <= 0:
+    try fail[void](error.Invalid, "resize: нулевой размер")
+  let st = cast[ptr ReferenceState](ctx)
+  st.width = width
+  st.height = height
+  try buildFrameTargets(st)
+  return
+
+proc refBeginFrame(ctx: pointer): !Texture =
+  ## Начинает кадр и отдаёт текстуру буфера обмена.
+  let st = cast[ptr ReferenceState](ctx)
+  if not isTextureAlive(st.backbuffer):
+    try fail[void](error.Invalid, "beginFrame: буфер обмена не создан")
+  return st.backbuffer
+
+proc refFrameDepth(ctx: pointer): Texture =
+  let st = cast[ptr ReferenceState](ctx)
+  return st.depth
+
+proc refEndFrame(ctx: pointer, params: PresentParams): !void =
+  ## Заканчивает кадр: сбрасывает счётчики кадра и «показывает» его.
+  let st = cast[ptr ReferenceState](ctx)
+  st.frames = st.frames + 1
+  var stats = st.stats
+  stats.drawCalls = 0
+  stats.triangles = 0
+  stats.passes = 0
+  stats.resolves = 0
+  stats.uniformBlocks = 0
+  st.stats = stats
+  return
+
+proc refFlushCommands(ctx: pointer): void =
+  discard ctx
+
+# ---------------------------------------------------------------------------
+# Операции: ресурсы
+# ---------------------------------------------------------------------------
+
+proc refCreateBuffer(ctx: pointer, buffer: var Buffer, data: pointer,
+                     size: int, usage: BufferUsage): !void =
+  let st = cast[ptr ReferenceState](ctx)
+  if size <= 0:
+    try fail[void](error.Invalid, "буфер: нулевой размер")
+  var slot = BufferSlot(alive: true, kind: buffer.kind, usage: usage,
+                        size: size)
+  slot.data = try newSeq[byte](st.alloc, size)
+  try st.buffers.add(slot)
+  let id = int32(st.buffers.len - 1)
+  if data != nullPointer():
+    var stored = st.buffers.get(int(id))
+    copyRows(stored.data, 0, data, int32(size), 1, 1, 0, 1)
+    st.buffers.set(int(id), stored)
+  buffer.dev = cast[pointer](st)
+  buffer.id = id
+  return
+
+proc refUpdateBuffer(ctx: pointer, buffer: Buffer, data: pointer, size: int,
+                     offset: int): !void =
+  let st = cast[ptr ReferenceState](ctx)
+  let index = findBuffer(st, buffer.id)
+  if index < 0:
+    try fail[void](error.Invalid, "буфер не создан")
+  if data == nullPointer():
+    try fail[void](error.Invalid, "updateBuffer: нет данных")
+  if size <= 0 or offset < 0 or offset + size > buffer.size:
+    try fail[void](error.Invalid, "updateBuffer: диапазон за пределами буфера")
+  var slot = st.buffers.get(index)
+  copyRows(slot.data, offset, data, int32(size), 1, 1, 0, 1)
+  st.buffers.set(index, slot)
+  return
+
+proc refCreateTexture(ctx: pointer, texture: var Texture, data: pointer,
+                      rowPitch: int): !void =
+  let st = cast[ptr ReferenceState](ctx)
+  if texture.width <= 0 or texture.height <= 0:
+    try fail[void](error.Invalid, "текстура: нулевой размер")
+  let id = try addTextureSlot(st, texture)
+  var slot = st.textures.get(int(id))
+  if data != nullPointer():
+    copyRows(slot.pixels, 0, data, slot.width, slot.height,
+             formatBytes(slot.format), rowPitch, normalizeSamples(int(slot.samples)))
+    st.textures.set(int(id), slot)
+  texture.dev = cast[pointer](st)
+  texture.id = id
+  return
+
+proc refUpdateTexture(ctx: pointer, texture: Texture, data: pointer,
+                      rowPitch: int): !void =
+  let st = cast[ptr ReferenceState](ctx)
+  let index = findTexture(st, texture.id)
+  if index < 0:
+    try fail[void](error.Invalid, "текстура не создана")
+  if data == nullPointer():
+    try fail[void](error.Invalid, "updateTexture: нет данных")
+  var slot = st.textures.get(index)
+  copyRows(slot.pixels, 0, data, slot.width, slot.height,
+           formatBytes(slot.format), rowPitch, normalizeSamples(int(slot.samples)))
+  st.textures.set(index, slot)
+  return
+
+proc refReadTexture(a: Allocator, ctx: pointer, texture: Texture): !Seq[byte] =
+  ## Читает содержимое текстуры: мип 0, плотная упаковка, строки сверху вниз.
+  let st = cast[ptr ReferenceState](ctx)
+  let index = findTexture(st, texture.id)
+  if index < 0:
+    try fail[void](error.Invalid, "readTexture: текстура не создана")
+  let slot = st.textures.get(index)
+  var result = try newSeq[byte](a, slot.pixels.len)
+  var i = 0
+  let total = slot.pixels.len
+  while i < total:
+    let value = slot.pixels.get(i)
+    result.set(i, value)
+    i = i + 1
+  return result
+
+proc refCreateSampler(ctx: pointer, sampler: var Sampler,
+                      desc: SamplerDesc): !void =
+  let st = cast[ptr ReferenceState](ctx)
+  try st.samplers.add(SamplerSlot(alive: true, desc: desc))
+  sampler.dev = cast[pointer](st)
+  sampler.id = int32(st.samplers.len - 1)
+  return
+
+proc refCreateShader(ctx: pointer, shader: var Shader,
+                     code: ShaderCode): !void =
+  let st = cast[ptr ReferenceState](ctx)
+  if code.source.len == 0 and code.spirv.len == 0:
+    try fail[void](error.Invalid, "шейдер: пустой исходник")
+  var slot = ShaderSlot(alive: true, stage: code.stage,
+                        codeBytes: code.source.len)
+  try st.shaders.add(slot)
+  shader.dev = cast[pointer](st)
+  shader.id = int32(st.shaders.len - 1)
+  shader.stage = code.stage
+  return
+
+proc refCreatePipeline(ctx: pointer, pipeline: var Pipeline,
+                       desc: PipelineDesc): !void =
+  let st = cast[ptr ReferenceState](ctx)
+  var slot = PipelineSlot(alive: true, topology: desc.topology,
+                          depthTest: desc.depthTest, depthWrite: desc.depthWrite,
+                          blend: desc.blend)
+  try st.pipelines.add(slot)
+  pipeline.dev = cast[pointer](st)
+  pipeline.id = int32(st.pipelines.len - 1)
+  return
+
+proc refDestroyBuffer(ctx: pointer, buffer: Buffer): void =
+  let st = cast[ptr ReferenceState](ctx)
+  let index = findBuffer(st, buffer.id)
+  if not (index < 0):
+    var slot = st.buffers.get(index)
+    slot.alive = false
+    slot.data.destroy()
+    slot.data = Seq[byte]()
+    st.buffers.set(index, slot)
+
+proc refDestroyTexture(ctx: pointer, texture: Texture): void =
+  let st = cast[ptr ReferenceState](ctx)
+  let index = findTexture(st, texture.id)
+  if not (index < 0):
+    var slot = st.textures.get(index)
+    slot.alive = false
+    slot.pixels.destroy()
+    slot.pixels = Seq[byte]()
+    st.textures.set(index, slot)
+
+proc refDestroySampler(ctx: pointer, sampler: Sampler): void =
+  let st = cast[ptr ReferenceState](ctx)
+  if not (sampler.id < 0 or int(sampler.id) >= st.samplers.len):
+    var slot = st.samplers.get(int(sampler.id))
+    slot.alive = false
+    st.samplers.set(int(sampler.id), slot)
+
+proc refDestroyShader(ctx: pointer, shader: Shader): void =
+  let st = cast[ptr ReferenceState](ctx)
+  if not (shader.id < 0 or int(shader.id) >= st.shaders.len):
+    var slot = st.shaders.get(int(shader.id))
+    slot.alive = false
+    st.shaders.set(int(shader.id), slot)
+
+proc refDestroyPipeline(ctx: pointer, pipeline: Pipeline): void =
+  let st = cast[ptr ReferenceState](ctx)
+  if not (pipeline.id < 0 or int(pipeline.id) >= st.pipelines.len):
+    var slot = st.pipelines.get(int(pipeline.id))
+    slot.alive = false
+    st.pipelines.set(int(pipeline.id), slot)
+
+# ---------------------------------------------------------------------------
+# Операции: отладка памяти
+# ---------------------------------------------------------------------------
+
+proc refMemoryStats(ctx: pointer): MemoryStats =
+  ## Сводка памяти, занятой живыми объектами.
+  let st = cast[ptr ReferenceState](ctx)
+  var stats = MemoryStats()
+  var i = 0
+  while i < st.textures.len:
+    let slot = st.textures.get(i)
+    if slot.alive:
+      stats.textureCount = stats.textureCount + 1
+      stats.texturesBytes = stats.texturesBytes + slot.pixels.len
+      stats.objectCount = stats.objectCount + 1
+    i = i + 1
+  i = 0
+  while i < st.buffers.len:
+    let slot = st.buffers.get(i)
+    if slot.alive:
+      stats.bufferCount = stats.bufferCount + 1
+      stats.buffersBytes = stats.buffersBytes + slot.size
+      stats.objectCount = stats.objectCount + 1
+    i = i + 1
+  i = 0
+  while i < st.shaders.len:
+    let slot = st.shaders.get(i)
+    if slot.alive:
+      stats.shaderCount = stats.shaderCount + 1
+      stats.shadersBytes = stats.shadersBytes + slot.codeBytes
+      stats.objectCount = stats.objectCount + 1
+    i = i + 1
+  i = 0
+  while i < st.pipelines.len:
+    let slot = st.pipelines.get(i)
+    if slot.alive:
+      stats.stateCount = stats.stateCount + 1
+      stats.objectCount = stats.objectCount + 1
+    i = i + 1
+  i = 0
+  while i < st.samplers.len:
+    let slot = st.samplers.get(i)
+    if slot.alive:
+      stats.samplerCount = stats.samplerCount + 1
+      stats.objectCount = stats.objectCount + 1
+    i = i + 1
+  stats.totalBytes = stats.buffersBytes + stats.texturesBytes + stats.shadersBytes
+  return stats
+
+proc refLiveReport(ctx: pointer): !string =
+  ## Отчёт о живых объектах.
+  ##
+  ## Текст статический: динамическая строка требовала бы аллокатора в месте
+  ## отчёта, а числа и так доступны через `memoryStats`.
+  discard ctx
+  return "reference: отчёт живых объектов считается в memoryStats"
+
+proc refMemoryDebugEnabled(ctx: pointer): bool =
+  discard ctx
+  return true
+
+proc refVideoMemory(ctx: pointer): VideoMemoryInfo =
+  ## Видеопамяти у эталонного бэкенда нет: данные недействительны.
+  discard ctx
+  return VideoMemoryInfo(valid: false)
+
+# ---------------------------------------------------------------------------
+# Операции: исполнение команд
+# ---------------------------------------------------------------------------
+
+proc refExecute(ctx: pointer, cmd: Command, uniformBytes: pointer): !void =
+  ## Исполняет одну команду. Порядок команд сохраняется.
+  let st = cast[ptr ReferenceState](ctx)
+
+  if cmd.kind == ckBeginRenderPass:
+    let colorIndex = findTexture(st, cmd.colorTarget.id)
+    if colorIndex < 0:
+      try fail[void](error.Invalid, "beginPass: цветовая цель не создана")
+    var colorSlot = st.textures.get(colorIndex)
+    try clearTextureSlot(colorSlot, cmd.clearColorEnabled, cmd.clearColor,
+                     false, 0.0, false, 0)
+    st.textures.set(colorIndex, colorSlot)
+    let depthIndex = findTexture(st, cmd.depthTarget.id)
+    if depthIndex >= 0:
+      if not isDepthFormat(cmd.depthTarget.format):
+        try fail[void](error.Invalid, "beginPass: цель глубины имеет цветовой формат")
+      var depthSlot = st.textures.get(depthIndex)
+      try clearTextureSlot(depthSlot, false, Color(), cmd.clearDepthEnabled,
+                       cmd.clearDepth, cmd.clearStencilEnabled,
+                       cmd.clearStencil)
+      st.textures.set(depthIndex, depthSlot)
+    bumpPass(st)
+    return
+
+  if cmd.kind == ckEndRenderPass:
+    return
+
+  if cmd.kind == ckSetViewport:
+    return
+
+  if cmd.kind == ckSetScissor:
+    return
+
+  if cmd.kind == ckBindPipeline:
+    if cmd.pipeline.id < 0 or int(cmd.pipeline.id) >= st.pipelines.len:
+      try fail[void](error.Invalid, "bindPipeline: конвейер не создан")
+    let slot = st.pipelines.get(int(cmd.pipeline.id))
+    if not slot.alive:
+      try fail[void](error.Invalid, "bindPipeline: конвейер уничтожен")
+    return
+
+  if cmd.kind == ckBindVertexBuffer:
+    if findBuffer(st, cmd.buffer.id) < 0:
+      try fail[void](error.Invalid, "bindVertexBuffer: буфер не создан")
+    return
+
+  if cmd.kind == ckBindIndexBuffer:
+    if findBuffer(st, cmd.buffer.id) < 0:
+      try fail[void](error.Invalid, "bindIndexBuffer: буфер не создан")
+    return
+
+  if cmd.kind == ckSetUniform:
+    bumpUniform(st)
+    return
+
+  if cmd.kind == ckSetTexture:
+    if findTexture(st, cmd.texture.id) < 0:
+      try fail[void](error.Invalid, "setTexture: текстура не создана")
+    if cmd.sampler.id < 0 or int(cmd.sampler.id) >= st.samplers.len:
+      try fail[void](error.Invalid, "setTexture: сэмплер не создан")
+    return
+
+  if cmd.kind == ckDraw:
+    var topology = ptTriangleList
+    if cmd.pipeline.id >= 0 and int(cmd.pipeline.id) < st.pipelines.len:
+      let pipeSlot = st.pipelines.get(int(cmd.pipeline.id))
+      topology = pipeSlot.topology
+    bumpDraw(st, trianglesOf(topology, cmd.count))
+    return
+
+  if cmd.kind == ckDrawIndexed:
+    var topology = ptTriangleList
+    if cmd.pipeline.id >= 0 and int(cmd.pipeline.id) < st.pipelines.len:
+      let pipeSlot = st.pipelines.get(int(cmd.pipeline.id))
+      topology = pipeSlot.topology
+    bumpDraw(st, trianglesOf(topology, cmd.count))
+    return
+
+  if cmd.kind == ckResolve:
+    ## Мультисэмплинговая цель сводится в обычную: берётся первая выборка
+    ## каждого пикселя. Полноценное усреднение — работа растеризатора, а его
+    ## у эталонного бэкенда нет.
+    let sourceIndex = findTexture(st, cmd.resolveSource.id)
+    let targetIndex = findTexture(st, cmd.resolveTarget.id)
+    if sourceIndex < 0 or targetIndex < 0:
+      try fail[void](error.Invalid, "resolve: текстура не создана")
+    var source = st.textures.get(sourceIndex)
+    var target = st.textures.get(targetIndex)
+    let bpp = formatBytes(source.format)
+    let samples = normalizeSamples(int(source.samples))
+    let perPixel = int(source.width) * int(source.height)
+    var i = 0
+    while i < perPixel:
+      var k = 0
+      while k < bpp:
+        let srcByte = source.pixels.get(i * bpp * samples + k)
+        target.pixels.set(i * bpp + k, srcByte)
+        k = k + 1
+      i = i + 1
+    st.textures.set(targetIndex, target)
+    bumpResolve(st)
+    return
+
+  return
+
+# ---------------------------------------------------------------------------
+# Сборка бэкенда
+# ---------------------------------------------------------------------------
+
+proc referenceOps(): BackendOps =
+  ## Таблица операций эталонного бэкенда — по одной на каждую операцию
+  ## контракта из `comedia/backend`.
+  return BackendOps(
+    shutdown: refShutdown,
+    resize: refResize,
+    beginFrame: refBeginFrame,
+    frameDepth: refFrameDepth,
+    endFrame: refEndFrame,
+    flushCommands: refFlushCommands,
+    createBuffer: refCreateBuffer,
+    updateBuffer: refUpdateBuffer,
+    createTexture: refCreateTexture,
+    updateTexture: refUpdateTexture,
+    readTexture: refReadTexture,
+    createSampler: refCreateSampler,
+    createShader: refCreateShader,
+    createPipeline: refCreatePipeline,
+    destroyBuffer: refDestroyBuffer,
+    destroyTexture: refDestroyTexture,
+    destroySampler: refDestroySampler,
+    destroyShader: refDestroyShader,
+    destroyPipeline: refDestroyPipeline,
+    memoryStats: refMemoryStats,
+    liveReport: refLiveReport,
+    memoryDebugEnabled: refMemoryDebugEnabled,
+    videoMemory: refVideoMemory,
+    execute: refExecute)
+
+proc newReferenceBackend*(a: Allocator, window: NativeWindow,
+                          options: DeviceOptions): !BackendDevice =
+  ## Создаёт эталонный бэкенд для окна заданного размера.
+  if window.width <= 0 or window.height <= 0:
+    try fail[void](error.Invalid, "окно: нулевой размер")
+  let memory = try allocZeroedBytes(a, sizeof(ReferenceState))
+  let st = cast[ptr ReferenceState](memory)
+  st.alloc = a
+  st.textures = try newSeq[TextureSlot](a, 0)
+  st.buffers = try newSeq[BufferSlot](a, 0)
+  st.samplers = try newSeq[SamplerSlot](a, 0)
+  st.shaders = try newSeq[ShaderSlot](a, 0)
+  st.pipelines = try newSeq[PipelineSlot](a, 0)
+  st.options = options
+  st.width = window.width
+  st.height = window.height
+  try buildFrameTargets(st)
+  let info = DeviceInfo(api: akReference, name: "Comedia Reference",
+                        apiVersion: "1.0", driverVersion: "cpu")
+  return BackendDevice(api: akReference, info: info, width: window.width,
+                       height: window.height, ctx: cast[pointer](st),
+                       ops: referenceOps())

@@ -1,0 +1,139 @@
+{.profile: system.}
+
+# Comedia — контракт между публичным API и графическим бэкендом.
+#
+# Порт `Graphics/Nimedia/src/gfx/backend.nim`. В Nim контракт — это
+# `BackendDevice = ref object of RootObj` с 24 `method`, и каждая реализация
+# (D3D11, OpenGL, Vulkan) наследует его.
+#
+# В Convulsions наследования, `method` и `ref` нет, поэтому контракт выражен
+# явно: `BackendDevice` — значение с указателем на состояние бэкенда (`ctx`) и
+# таблицей операций (`BackendOps`), где каждая операция — C-указатель на
+# процедуру (`proc(...)`). Это ровно то, во что компилятор Nim превращал
+# `method`, только таблица собрана руками и лежит в значении, а не в объекте.
+#
+# Публичный слой (`comedia/api`, `comedia/commands`) ничего не знает про
+# конкретный API: он складывает команды в `CommandBuffer` и отдаёт их бэкенду
+# по одной через `ops.execute`.
+
+import core/mem
+import core/seq
+import core/string
+import comedia/types
+
+# ---------------------------------------------------------------------------
+# Входные данные бэкенда
+# ---------------------------------------------------------------------------
+
+type
+  ShaderCode* = object
+    ## Всё, что нужно бэкенду, чтобы собрать шейдер.
+    stage*: ShaderStage
+    source*: string
+      ## Исходник HLSL или GLSL.
+    path*: string
+      ## Путь к файлу — для сообщений об ошибках.
+    entryPoint*: string
+      ## Имя точки входа: VSMain/PSMain у HLSL, main у GLSL.
+    spirv*: Seq[uint32]
+      ## Готовый SPIR-V: единственное, что понимает Vulkan.
+
+  PresentParams* = object
+    ## Что нужно знать бэкенду при показе кадра.
+    vsync*: bool
+    mode*: PresentMode
+
+# ---------------------------------------------------------------------------
+# Таблица операций
+# ---------------------------------------------------------------------------
+
+type
+  BackendOps* = object
+    ## Операции бэкенда — по одной на каждый `method` из Nim-контракта.
+    ##
+    ## Все слоты обязаны быть заполнены: незаполненный слот — ошибка бэкенда,
+    ## а не приложения, и `checkOps` сообщает о ней до вызова.
+    shutdown*: proc(ctx: pointer): void
+    resize*: proc(ctx: pointer, width: int32, height: int32): !void
+    beginFrame*: proc(ctx: pointer): !Texture
+    frameDepth*: proc(ctx: pointer): Texture
+    endFrame*: proc(ctx: pointer, params: PresentParams): !void
+    flushCommands*: proc(ctx: pointer): void
+    createBuffer*: proc(ctx: pointer, buffer: var Buffer, data: pointer,
+                        size: int, usage: BufferUsage): !void
+    updateBuffer*: proc(ctx: pointer, buffer: Buffer, data: pointer,
+                        size: int, offset: int): !void
+    createTexture*: proc(ctx: pointer, texture: var Texture, data: pointer,
+                         rowPitch: int): !void
+    updateTexture*: proc(ctx: pointer, texture: Texture, data: pointer,
+                         rowPitch: int): !void
+    readTexture*: proc(a: Allocator, ctx: pointer, texture: Texture): !Seq[byte]
+    createSampler*: proc(ctx: pointer, sampler: var Sampler,
+                         desc: SamplerDesc): !void
+    createShader*: proc(ctx: pointer, shader: var Shader,
+                        code: ShaderCode): !void
+    createPipeline*: proc(ctx: pointer, pipeline: var Pipeline,
+                          desc: PipelineDesc): !void
+    destroyBuffer*: proc(ctx: pointer, buffer: Buffer): void
+    destroyTexture*: proc(ctx: pointer, texture: Texture): void
+    destroySampler*: proc(ctx: pointer, sampler: Sampler): void
+    destroyShader*: proc(ctx: pointer, shader: Shader): void
+    destroyPipeline*: proc(ctx: pointer, pipeline: Pipeline): void
+    memoryStats*: proc(ctx: pointer): MemoryStats
+    liveReport*: proc(ctx: pointer): !string
+    memoryDebugEnabled*: proc(ctx: pointer): bool
+    videoMemory*: proc(ctx: pointer): VideoMemoryInfo
+    execute*: proc(ctx: pointer, cmd: Command, uniformBytes: pointer): !void
+
+  BackendDevice* = object
+    ## Состояние одного графического API.
+    ##
+    ## `api`, `info`, `width`, `height` дублируют устройство, чтобы бэкенду не
+    ## приходилось ходить обратно; `ctx` — его собственное состояние.
+    api*: ApiKind
+    info*: DeviceInfo
+    width*: int32
+    height*: int32
+    ctx*: pointer
+    ops*: BackendOps
+
+# ---------------------------------------------------------------------------
+# Проверка контракта
+# ---------------------------------------------------------------------------
+
+proc emptyBackendOps*(): BackendOps =
+  ## Пустая таблица: все слоты нулевые.
+  return BackendOps()
+
+proc checkOps*(ops: BackendOps): !void =
+  ## Контракт заполнен целиком.
+  ##
+  ## Проверка заменяет `raise` базового метода Nim: недоделанный бэкенд
+  ## сообщает о себе здесь, а не падением на нулевом указателе.
+  if isNull(ops.execute):
+    try fail[void](error.Invalid, "бэкенд не умеет исполнять команды")
+  if isNull(ops.createBuffer):
+    try fail[void](error.Invalid, "бэкенд не создаёт буферы")
+  if isNull(ops.createTexture):
+    try fail[void](error.Invalid, "бэкенд не создаёт текстуры")
+  if isNull(ops.createSampler):
+    try fail[void](error.Invalid, "бэкенд не создаёт сэмплеры")
+  if isNull(ops.createShader):
+    try fail[void](error.Invalid, "бэкенд не создаёт шейдеры")
+  if isNull(ops.createPipeline):
+    try fail[void](error.Invalid, "бэкенд не создаёт пайплайны")
+  if isNull(ops.beginFrame):
+    try fail[void](error.Invalid, "бэкенд не начинает кадр")
+  if isNull(ops.endFrame):
+    try fail[void](error.Invalid, "бэкенд не заканчивает кадр")
+  return
+
+proc describe*(a: Allocator, backend: BackendDevice): !string =
+  ## Строка вида «Reference (Comedia CPU)», удобная для логов.
+  ##
+  ## `concat` принимает ровно три части, поэтому строка собирается в два шага.
+  let head = try concat(a, apiName(backend.api), " (")
+  defer: head.destroy()
+  let body = try concat(a, head, backend.info.name)
+  defer: body.destroy()
+  return concat(a, body, ")")

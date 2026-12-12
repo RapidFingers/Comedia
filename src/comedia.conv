@@ -1,0 +1,38 @@
+{.profile: system.}
+
+# Comedia — точка входа библиотеки.
+#
+# Порт `Graphics/Nimedia/src/nimmedia.nim`. В Nim входной модуль — это
+# `import` + `export` четырёх модулей; в Convulsions — `import` + `export from`.
+#
+#   import comedia
+#
+#   var device = try newDevice(a, window, defaultDeviceOptions())
+#   var cb = try newCommandBuffer(a, device)
+#   try beginPassSimple(cb, device.backbuffer, device.depthTarget, rgb(0.07, 0.09, 0.13))
+#   try bindPipeline(cb, pipeline)
+#   try bindVertexBuffer(cb, mesh, 0, 0)
+#   try drawInstanced(cb, 3, 1)
+#   try endPass(cb)
+#   try submit(device, cb)
+#   try endFrame(device)
+#
+# Бэкенды импортировать не нужно: публичный слой сам создаёт эталонный бэкенд.
+
+import comedia/types
+import comedia/math
+import comedia/backend
+import comedia/reference
+import comedia/api
+import comedia/commands
+import comedia/uniforms
+import comedia/d3d11
+
+export from comedia/types
+export from comedia/math
+export from comedia/backend
+export from comedia/reference
+export from comedia/api
+export from comedia/commands
+export from comedia/uniforms
+export from comedia/d3d11

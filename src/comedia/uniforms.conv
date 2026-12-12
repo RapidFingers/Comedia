@@ -1,0 +1,270 @@
+{.profile: system.}
+
+## Униформа: раскладка блока и упаковка значений.
+##
+## Порт раздела униформ `Nimedia/src/gfx/api.nim` (UniformLayout,
+## UniformKind, UniformEntry, uniformLayout, packUniforms, f1..f4, m4).
+##
+## Раскладка считается по правилам std140 (Vulkan и OpenGL) и по тем же
+## правилам выравнивания, что и HLSL cbuffer: float — 4 байта, vec2 — 8,
+## vec3 занимает 16 байт (12 значимых), vec4 — 16, mat4 — четыре вектора по
+## 16 (64 байта). Каждое поле встаёт на смещение, кратное своему выравниванию,
+## итоговый размер округляется вверх до 16 и не меньше 16.
+##
+## ВЛАДЕНИЕ: `UniformLayout.names/offsets/kinds` и `UniformEntry.data/name` —
+## владеющие Seq/string. Раскладка копирует имена, которые ей передали, и
+## освобождает свои Seq через `destroy()` (рекурсивно, вместе со строками).
+## Вызывающий обязан вызвать `layout.destroy()` и `entry.destroy()` для
+## каждого поля, иначе debug-аллокатор сообщит об утечке.
+
+import core/mem
+import core/seq
+import core/slice
+import core/string
+import comedia/math
+
+type
+  UniformKind* = enum
+    ## Тип поля униформы: от него зависит, сколько байт занимает поле.
+    ukFloat1
+    ukFloat2
+    ukFloat3
+    ukFloat4
+    ukMat4
+
+  UniformLayout* = object
+    ## Раскладка блока униформы: размер, имена полей, смещения и типы.
+    ##
+    ## Имена нужны, чтобы бэкенд сам находил смещения. Владение Seq — за
+    ## вызывающим: `emit layout.destroy()` освобождает все три Seq вместе
+    ## со строками имён.
+    size*: int
+    names*: Seq[string]
+    offsets*: Seq[int]
+    kinds*: Seq[UniformKind]
+
+  UniformEntry* = object
+    ## Поле униформы для передачи в шейдер.
+    ##
+    ## `data` и `name` — владеющие; освобождает `entry.destroy()`.
+    kind*: UniformKind
+    data*: Seq[float32]
+    name*: string
+
+proc uniformLayout*(a: Allocator, names: Seq[string]): !UniformLayout =
+  ## Считает раскладку блока униформы по именам полей.
+  ##
+  ## Тип поля определяется по последнему символу имени: «1» — float,
+  ## «2» — vec2, «3» — vec3, «4» — vec4, «M» — mat4. Так блок описывается
+  ## одной строкой имён, не пересчитывая смещения вручную:
+  ##
+  ##   let layout = try uniformLayout(a, names(["mvpM", "time1"]))
+  ##
+  ## при этом layout.size == 80: матрица (64 байта) и float (4 байта),
+  ## добитые до 16-байтного выравнивания.
+  ##
+  ## `names` — заимствованный Seq: процедура копирует имена в свою раскладку
+  ## и не освобождает вход. Незнакомый суффикс или имя короче двух символов —
+  ## error.Invalid.
+  var lay = UniformLayout(size: 0)
+  lay.names = try newSeq[string](a, 0)
+  errdefer: lay.destroy()
+  lay.offsets = try newSeq[int](a, 0)
+  lay.kinds = try newSeq[UniformKind](a, 0)
+
+  var offset = 0
+  var i = 0
+  while i < names.len:
+    let name = names.get(i)
+    if name.len < 2:
+      return try fail[UniformLayout](error.Invalid,
+        "uniformLayout: имя поля должно заканчиваться типом")
+    let nameBytes = name.bytes()
+    let suffix = nameBytes.at(name.len - 1)
+    var kind = ukFloat1
+    var align = 16
+    if suffix == '1':
+      kind = ukFloat1
+      align = 4
+    elif suffix == '2':
+      kind = ukFloat2
+      align = 8
+    elif suffix == '3':
+      kind = ukFloat3
+      align = 16
+    elif suffix == '4':
+      kind = ukFloat4
+      align = 16
+    elif suffix == 'M':
+      kind = ukMat4
+      align = 16
+    else:
+      return try fail[UniformLayout](error.Invalid,
+        "uniformLayout: неизвестный тип поля (ожидается 1, 2, 3, 4 или M)")
+    let rem = offset % align
+    if rem != 0:
+      offset = offset + (align - rem)
+    let copy = try concat(a, name, "")
+    try lay.names.add(copy)
+    try lay.offsets.add(offset)
+    try lay.kinds.add(kind)
+    if kind == ukFloat1:
+      offset = offset + 4
+    elif kind == ukFloat2:
+      offset = offset + 8
+    elif kind == ukFloat3:
+      offset = offset + 12
+    elif kind == ukFloat4:
+      offset = offset + 16
+    else:
+      offset = offset + 64
+    i = i + 1
+
+  let tail = offset % 16
+  if tail != 0:
+    offset = offset + (16 - tail)
+  if offset == 0:
+    offset = 16
+  lay.size = offset
+  return lay
+
+proc fieldCount*(kind: UniformKind): int =
+  ## Сколько float32 занимает поле данного типа (1/2/3/4/16).
+  if kind == ukFloat1:
+    return 1
+  if kind == ukFloat2:
+    return 2
+  if kind == ukFloat3:
+    return 3
+  if kind == ukFloat4:
+    return 4
+  return 16
+
+proc packUniforms*(a: Allocator, layout: UniformLayout,
+                   values: Seq[UniformEntry]): !Seq[byte] =
+  ## Укладывает значения полей в байты блока униформы.
+  ##
+  ## На вход идёт набор полей «имя — значение»: порядок не важен, важно,
+  ## чтобы имена совпадали с раскладкой. Так приложение не может случайно
+  ## перепутать местами матрицу и время. Байты пишутся по одному из битов
+  ## `float32` (побитовая реинтерпретация `cast`), поэтому значения уходят в
+  ## буфер ровно такими, какими их увидит шейдер: ukMat4 — 16 float32 в
+  ## порядке c*4+r (column-major), данные готовит вызывающий (см. `m4`).
+  ##
+  ## `layout` и `values` — заимствованные: процедура ничего не освобождает.
+  if values.len != layout.names.len:
+    return try fail[Seq[byte]](error.Invalid,
+      "packUniforms: число полей не совпадает с раскладкой")
+  var out = try newSeq[byte](a, layout.size)
+  errdefer: out.destroy()
+
+  var i = 0
+  while i < values.len:
+    let entry = values.get(i)
+    var index = 0 - 1
+    var j = 0
+    while j < layout.names.len:
+      if equal(layout.names.get(j), entry.name):
+        index = j
+        break
+      j = j + 1
+    if index < 0:
+      return try fail[Seq[byte]](error.Invalid,
+        "packUniforms: поле отсутствует в раскладке")
+    if layout.kinds.get(index) != entry.kind:
+      return try fail[Seq[byte]](error.Invalid,
+        "packUniforms: поле объявлено другим типом")
+    let count = fieldCount(entry.kind)
+    if entry.data.len != count:
+      return try fail[Seq[byte]](error.Invalid,
+        "packUniforms: неверное число значений поля")
+    let off = layout.offsets.get(index)
+    if off + count * 4 > layout.size:
+      return try fail[Seq[byte]](error.Invalid,
+        "packUniforms: раскладка меньше объявленного поля")
+    var k = 0
+    while k < count:
+      let bits = cast[uint32](entry.data.get(k))
+      let bytesOf = cast[array[4, byte]](bits)
+      out.set(off + k * 4, bytesOf[0])
+      out.set(off + k * 4 + 1, bytesOf[1])
+      out.set(off + k * 4 + 2, bytesOf[2])
+      out.set(off + k * 4 + 3, bytesOf[3])
+      k = k + 1
+    i = i + 1
+  return out
+
+# ---------------------------------------------------------------------------
+# Хелперы полей
+# ---------------------------------------------------------------------------
+#
+# f1..f4 не получают аллокатор (как в Nim-оригинале, где `@[...]` брал
+# системный), поэтому данные и имя выделяются cAllocator'ом; отказ аллокатора
+# здесь — не ошибка вызывающего, а нехватка памяти, поэтому `panic`. Каждый
+# Seq/string хранит свой аллокатор, так что `entry.destroy()` освобождает их
+# корректно.
+
+proc ownedName(a: Allocator, name: string): string =
+  var copy = concat(a, name, "") catch:
+    error.OutOfMemory => panic("uniforms: нет памяти для имени поля")
+    else => panic("uniforms: аллокатор отказал")
+  return copy
+
+proc entryData(values: Vec4, count: int): Seq[float32] =
+  var data = newSeq[float32](cAllocator(), count) catch:
+    error.OutOfMemory => panic("uniforms: нет памяти для данных поля")
+    else => panic("uniforms: аллокатор отказал")
+  var i = 0
+  while i < count:
+    var v: float32 = 0.0
+    if i == 0:
+      v = values.x
+    elif i == 1:
+      v = values.y
+    elif i == 2:
+      v = values.z
+    else:
+      v = values.w
+    data.set(i, v)
+    i = i + 1
+  return data
+
+proc f1*(name: string, value: float32): UniformEntry =
+  ## Поле униформы типа float.
+  var data = entryData(vec4(value, 0.0, 0.0, 0.0), 1)
+  return UniformEntry(kind: ukFloat1, data: data,
+    name: ownedName(cAllocator(), name))
+
+proc f2*(name: string, x: float32, y: float32): UniformEntry =
+  ## Поле униформы типа vec2.
+  var data = entryData(vec4(x, y, 0.0, 0.0), 2)
+  return UniformEntry(kind: ukFloat2, data: data,
+    name: ownedName(cAllocator(), name))
+
+proc f3*(name: string, x: float32, y: float32, z: float32): UniformEntry =
+  ## Поле униформы типа vec3.
+  var data = entryData(vec4(x, y, z, 0.0), 3)
+  return UniformEntry(kind: ukFloat3, data: data,
+    name: ownedName(cAllocator(), name))
+
+proc f4*(name: string, x: float32, y: float32, z: float32,
+         w: float32): UniformEntry =
+  ## Поле униформы типа vec4.
+  var data = entryData(vec4(x, y, z, w), 4)
+  return UniformEntry(kind: ukFloat4, data: data,
+    name: ownedName(cAllocator(), name))
+
+proc m4*(a: Allocator, name: string, value: Mat4): !UniformEntry =
+  ## Поле униформы типа mat4. Порядок элементов — column-major, как в
+  ## comedia/math: HLSL-бэкенд транспонирует матрицу при передаче.
+  var data = try newSeq[float32](a, 16)
+  errdefer: data.destroy()
+  var c = 0
+  while c < 4:
+    var r = 0
+    while r < 4:
+      data.set(c * 4 + r, value.m[c][r])
+      r = r + 1
+    c = c + 1
+  let nm = try concat(a, name, "")
+  return UniformEntry(kind: ukMat4, name: nm, data: data)

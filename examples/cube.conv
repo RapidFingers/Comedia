@@ -1,0 +1,277 @@
+{.profile: system.}
+
+# Пример Comedia: вращающийся текстурированный куб на Direct3D 11.
+#
+# Окно создаёт Cowindow, кадр рисует Comedia. Проверяется весь путь:
+#   окно → устройство с цепочкой обмена → шейдеры (D3DCompile) →
+#   вершинный/индексный буферы → текстура и сэмплер → команды кадра →
+#   Present → чтение пикселя из буфера обмена.
+#
+# Сборка (из каталога Langs/Convulsions):
+#   bin/cvn build ../../Graphics/Comedia/examples/cube.conv `
+#     --library=cowindow=../../Graphics/Cowindow `
+#     --path=../../Graphics/Comedia/src --path=stdlib `
+#     --release --gui -o build/cube.exe
+#   build/cube.exe
+#
+# С --gui приложение собирается как Windows GUI (-mwindows): консоли нет,
+# поэтому диагностика печатается только при её наличии (hasConsole).
+#
+# Куб вращается, пока окно открыто. После третьего кадра пример читает
+# центральный пиксель: он обязан отличаться от цвета очистки, иначе куб не
+# нарисовался. Это единственная проверка, которую можно сделать без глаз.
+
+import core/mem
+import core/seq
+import core/io
+import core/fmt
+from cowindow import Window, newWindow, waitEvents, closeRequested, clientWidth, clientHeight, closeWindow
+import comedia
+
+const VertexShaderSource = "cbuffer U : register(b0) { float4x4 mvp; float4 time; }; struct VSIn { float3 pos : POSITION0; float2 uv : TEXCOORD0; }; struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; }; VSOut VSMain(VSIn i) { VSOut o; o.pos = mul(mvp, float4(i.pos, 1.0)); o.uv = i.uv; return o; }"
+
+const FragmentShaderSource = "Texture2D tex : register(t0); SamplerState smp : register(s0); float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return tex.Sample(smp, uv); }"
+
+proc getConsoleWindow(): pointer
+  ## Окно консоли процесса; при сборке с --gui его нет.
+  {.dynlib: "kernel32", importc: "GetConsoleWindow", stdcall.}
+
+proc hasConsole(): bool =
+  ## В GUI-сборке (-mwindows) stdout недоступен: print вернул бы ошибку
+  ## и уронил пример с кодом 1, поэтому печатать можно только при консоли.
+  return getConsoleWindow() != nullPointer()
+
+proc vertexAt(vertices: var Seq[float32], index: int, x: float32, y: float32,
+              z: float32, u: float32, v: float32): void =
+  ## Одна вершина: позиция (3 float32) и UV (2 float32); stride 20.
+  let i = index * 5
+  vertices.set(i, x)
+  vertices.set(i + 1, y)
+  vertices.set(i + 2, z)
+  vertices.set(i + 3, u)
+  vertices.set(i + 4, v)
+
+proc fillCube(vertices: var Seq[float32], indices: var Seq[uint32]): void =
+  ## Шесть граней по четыре вершины; обход против часовой при взгляде
+  ## снаружи. Раньше все грани строились плоскими в плоскости z = const, и
+  ## боковые стенки вырождались в отдельные плоскости вместо куба.
+  let lo: float32 = 0.5
+  let hi: float32 = float32(0) - 0.5
+
+  # передняя (z = +0.5)
+  vertexAt(vertices, 0, hi, hi, lo, 0.0, 0.0)
+  vertexAt(vertices, 1, lo, hi, lo, 1.0, 0.0)
+  vertexAt(vertices, 2, lo, lo, lo, 1.0, 1.0)
+  vertexAt(vertices, 3, hi, lo, lo, 0.0, 1.0)
+
+  # задняя (z = -0.5)
+  vertexAt(vertices, 4, lo, hi, hi, 0.0, 0.0)
+  vertexAt(vertices, 5, hi, hi, hi, 1.0, 0.0)
+  vertexAt(vertices, 6, hi, lo, hi, 1.0, 1.0)
+  vertexAt(vertices, 7, lo, lo, hi, 0.0, 1.0)
+
+  # правая (x = +0.5)
+  vertexAt(vertices, 8, lo, hi, lo, 0.0, 0.0)
+  vertexAt(vertices, 9, lo, hi, hi, 1.0, 0.0)
+  vertexAt(vertices, 10, lo, lo, hi, 1.0, 1.0)
+  vertexAt(vertices, 11, lo, lo, lo, 0.0, 1.0)
+
+  # левая (x = -0.5)
+  vertexAt(vertices, 12, hi, hi, hi, 0.0, 0.0)
+  vertexAt(vertices, 13, hi, hi, lo, 1.0, 0.0)
+  vertexAt(vertices, 14, hi, lo, lo, 1.0, 1.0)
+  vertexAt(vertices, 15, hi, lo, hi, 0.0, 1.0)
+
+  # верхняя (y = +0.5)
+  vertexAt(vertices, 16, hi, lo, lo, 0.0, 0.0)
+  vertexAt(vertices, 17, lo, lo, lo, 1.0, 0.0)
+  vertexAt(vertices, 18, lo, lo, hi, 1.0, 1.0)
+  vertexAt(vertices, 19, hi, lo, hi, 0.0, 1.0)
+
+  # нижняя (y = -0.5)
+  vertexAt(vertices, 20, hi, hi, hi, 0.0, 0.0)
+  vertexAt(vertices, 21, lo, hi, hi, 1.0, 0.0)
+  vertexAt(vertices, 22, lo, hi, lo, 1.0, 1.0)
+  vertexAt(vertices, 23, hi, hi, lo, 0.0, 1.0)
+
+  var f = 0
+  while f < 6:
+    let v = uint32(f * 4)
+    let i = f * 6
+    indices.set(i, v)
+    indices.set(i + 1, v + 1)
+    indices.set(i + 2, v + 2)
+    indices.set(i + 3, v)
+    indices.set(i + 4, v + 2)
+    indices.set(i + 5, v + 3)
+    f = f + 1
+
+proc fillChecker(pixels: var Seq[byte]): void =
+  ## Шахматная текстура 8×8: без неё поворот куба не виден.
+  var y = 0
+  while y < 8:
+    var x = 0
+    while x < 8:
+      let offset = (y * 8 + x) * 4
+      let bright = (x + y) % 2 == 0
+      if bright:
+        pixels.set(offset, byte(240))
+        pixels.set(offset + 1, byte(150))
+        pixels.set(offset + 2, byte(60))
+      else:
+        pixels.set(offset, byte(40))
+        pixels.set(offset + 1, byte(90))
+        pixels.set(offset + 2, byte(200))
+      pixels.set(offset + 3, byte(255))
+      x = x + 1
+    y = y + 1
+
+proc buildMvp(width: int32, height: int32, angle: float32): Mat4 =
+  let model = matMul(rotationY(angle), rotationX(angle * 0.7))
+  let view = lookAt(vec3(0.0, 0.0, 3.2), vec3(0.0, 0.0, 0.0),
+                    vec3(0.0, 1.0, 0.0))
+  var aspect: float32 = 1.0
+  if height > 0:
+    aspect = float32(width) / float32(height)
+  let projection = perspective(radians(55.0), aspect, 0.1, 100.0)
+  return matMul(projection, matMul(view, model))
+
+proc main(): !void =
+  let a = cAllocator()
+  var win = try newWindow("Comedia: вращающийся куб", 800, 600)
+  defer: win.closeWindow()
+  let width = win.clientWidth()
+  let height = win.clientHeight()
+  let window = NativeWindow(handle: win.hwnd, width: width, height: height)
+  var device = try newDeviceAs(a, window, defaultDeviceOptions(),
+                               akDirect3D11)
+  defer: closeDevice(device)
+  if hasConsole():
+    try print("устройство: {}\n", apiNameOf(device))
+
+  # --- геометрия ---------------------------------------------------------
+  var vertices = try newSeq[float32](a, 24 * 5)
+  defer: vertices.destroy()
+  var indices = try newSeq[uint32](a, 36)
+  defer: indices.destroy()
+  fillCube(vertices, indices)
+  let vertexSlice = vertices.asSlice()
+  let indexSlice = indices.asSlice()
+  let vertexBuffer = try newBuffer(device, bkVertex, buStatic,
+                                   vertexSlice.len * 4, 20,
+                                   cast[pointer](vertexSlice.data))
+  let indexBuffer = try newBuffer(device, bkIndex, buStatic,
+                                  indexSlice.len * 4, 4,
+                                  cast[pointer](indexSlice.data))
+
+  # --- текстура ----------------------------------------------------------
+  var texturePixels = try newSeq[byte](a, 8 * 8 * 4)
+  defer: texturePixels.destroy()
+  fillChecker(texturePixels)
+  let pixelSlice = texturePixels.asSlice()
+  let textureDesc = TextureDesc(width: 8, height: 8, format: tfRGBA8,
+                                sampled: true, renderTarget: false,
+                                depthStencil: false, mipLevels: 1, samples: 1)
+  var texture = try newTexture(device, textureDesc,
+                               cast[pointer](pixelSlice.data), 8 * 4)
+  defer: destroyTexture(device, texture)
+  var sampler = try newSampler(device, defaultSamplerDesc())
+  defer: destroySampler(device, sampler)
+
+  # --- шейдеры и пайплайн ------------------------------------------------
+  var vs = try newShader(device, ssVertex, VertexShaderSource, "", "VSMain",
+                         Seq[uint32]())
+  defer: destroyShader(device, vs)
+  var fs = try newShader(device, ssFragment, FragmentShaderSource, "", "PSMain",
+                         Seq[uint32]())
+  defer: destroyShader(device, fs)
+  var layout = VertexLayout(stride: 20, instanceStride: 0)
+  layout.attributes = try newSeq[VertexAttribute](a, 2)
+  defer: layout.attributes.destroy()
+  layout.attributes.set(0, VertexAttribute(semantic: "POSITION",
+                                           semanticIndex: 0, format: vfFloat3,
+                                           offset: 0, slot: 0,
+                                           step: vsVertex))
+  layout.attributes.set(1, VertexAttribute(semantic: "TEXCOORD",
+                                           semanticIndex: 0, format: vfFloat2,
+                                           offset: 12, slot: 0,
+                                           step: vsVertex))
+  var pipelineDesc = PipelineDesc(vertexShader: vs, fragmentShader: fs,
+                                  layout: layout, topology: ptTriangleList,
+                                  patchControlPoints: 0, cull: cmBack,
+                                  frontFace: ffCounterClockwise,
+                                  depthTest: true, depthWrite: true,
+                                  depthCompare: coLessEqual, blend: bmNone,
+                                  colorFormat: tfRGBA8, depthFormat: tfDepth32,
+                                  sampleCount: 1, stencilOnly: false)
+  var pipeline = try newPipeline(device, pipelineDesc)
+  defer: destroyPipeline(device, pipeline)
+
+  # --- униформа ----------------------------------------------------------
+  var names = try newSeq[string](a, 2)
+  defer: names.destroy()
+  names.set(0, "mvpM")
+  names.set(1, "time1")
+  var layoutDesc = try uniformLayout(a, names)
+  defer: layoutDesc.destroy()
+
+  var cb = try newCommandBuffer(a, device)
+  defer: destroyCommandBuffer(cb)
+
+  var frames = 0
+  var checked = false
+  while waitEvents(win, 16):
+    if closeRequested(win):
+      break
+    let angle = float32(frames) * 0.02
+    let mvp = buildMvp(device.width, device.height, angle)
+    clearCommands(cb)
+
+    # Записи униформы создаются на кадр и освобождаются сразу после упаковки:
+    # имена и данные в них — владеющие, и держать их до следующего кадра
+    # значит копить по несколько блоков на кадр.
+    var frameEntries = try newSeq[UniformEntry](a, 2)
+    frameEntries.set(0, f1("time1", angle))
+    frameEntries.set(1, try m4(a, "mvpM", mvp))
+    var uniformBytes = try packUniforms(a, layoutDesc, frameEntries)
+    frameEntries.destroy()
+
+    let target = try beginFrame(device)
+    try beginPassSimple(cb, target, device.depthTarget,
+                        rgba(0.08, 0.09, 0.12, 1.0))
+    try setViewportFull(cb, device.width, device.height)
+    try bindPipeline(cb, pipeline)
+    try bindVertexBuffer(cb, vertexBuffer, 0, 0)
+    try bindIndexBuffer(cb, indexBuffer, 0)
+    try setUniform(cb, uniformBytes, 0)
+    try setTexture(cb, texture, sampler, 0)
+    try drawIndexed(cb, 36, 0, 0, 1, 0)
+    try endPass(cb)
+    try submit(device, cb)
+    uniformBytes.destroy()
+
+    # Читать кадр нужно ДО endFrame: Present меняет буфер обмена, и после него
+    # readTexture вернёт уже другой (пустой) буфер.
+    if frames == 3 and not checked:
+      checked = true
+      let pixels = try readTexture(a, device, target)
+      let cx = int(device.width) / 2
+      let cy = int(device.height) / 2
+      let offset = (cy * int(device.width) + cx) * 4
+      let r = int(pixels.get(offset))
+      let g = int(pixels.get(offset + 1))
+      let b = int(pixels.get(offset + 2))
+      pixels.destroy()
+      if hasConsole():
+        try print("центр кадра: rgb({}, {}, {})\n", r, g, b)
+        if r == 20 and g == 23 and b == 31:
+          try print("внимание: в центре цвет очистки — куб не нарисовался\n")
+
+    try endFrame(device)
+    frames = frames + 1
+
+  if hasConsole():
+    let stats = memoryStats(device)
+    try print("кадров: {}, буферов: {}, текстур: {}, шейдеров: {}\n", frames,
+              stats.bufferCount, stats.textureCount, stats.shaderCount)
+    try println("cube-ok")

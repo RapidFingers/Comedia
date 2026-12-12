@@ -1,0 +1,316 @@
+{.profile: system.}
+
+## Математика для приложений: векторы, матрицы, преобразования.
+##
+## Порт `Nimedia/src/gfx/math.nim` на Convulsions. Матрицы хранятся по
+## столбцам (column-major): `m[столбец][строка]` — так же, как их ждут
+## OpenGL и Vulkan, и так же, как их принято передавать в шейдер по memory
+## layout. Direct3D 11 получает ту же память с транспонированием в бэкенде.
+##
+## Отличия от оригинала — только из-за ограничений языка: операторы заменены
+## именами процедур (нет перегрузки), `$`-форматирования матрицы нет (нет
+## перегрузки `$`), вместо `sqrt`/`sin`/`cos`/`tan` из `std/math` вызываются
+## C-функции с `float32` (`sqrtf`, `sinf`, `cosf`, `tanf`). Числовой литерал
+## приводится к типу второго операнда только когда стоит справа, поэтому
+## «литерал слева» (`1.0 - c`, `2.0 / w`, `0.0 - x`) записан через
+## типизированные float32-константы Zero/One/Two/OneEighty: без этого
+## выражение получает тип float64 и не присваивается float32.
+
+proc sqrtf(x: float32): float32 {.importc: "sqrtf", header: "<math.h>", cdecl.}
+proc sinf(x: float32): float32 {.importc: "sinf", header: "<math.h>", cdecl.}
+proc cosf(x: float32): float32 {.importc: "cosf", header: "<math.h>", cdecl.}
+proc tanf(x: float32): float32 {.importc: "tanf", header: "<math.h>", cdecl.}
+
+const Pi* = 3.141592653589793
+  ## Число пи.
+
+const Zero: float32 = 0.0
+const One: float32 = 1.0
+const Two: float32 = 2.0
+const OneEighty: float32 = 180.0
+
+type
+  Vec2* = object
+    x*: float32
+    y*: float32
+
+  Vec3* = object
+    x*: float32
+    y*: float32
+    z*: float32
+
+  Vec4* = object
+    x*: float32
+    y*: float32
+    z*: float32
+    w*: float32
+
+  Mat4* = object
+    ## Матрица 4x4 по столбцам: m[column][row].
+    m*: array[4, array[4, float32]]
+
+  Quat* = object
+    ## Кватернион вращения: xyz — ось, w — косинус половины угла.
+    x*: float32
+    y*: float32
+    z*: float32
+    w*: float32
+
+# ---------------------------------------------------------------------------
+# Векторы
+# ---------------------------------------------------------------------------
+
+proc vec2*(x: float32, y: float32): Vec2 =
+  return Vec2(x: x, y: y)
+
+proc vec3*(x: float32, y: float32, z: float32): Vec3 =
+  return Vec3(x: x, y: y, z: z)
+
+proc vec4*(x: float32, y: float32, z: float32, w: float32): Vec4 =
+  return Vec4(x: x, y: y, z: z, w: w)
+
+proc addV2*(a: Vec2, b: Vec2): Vec2 =
+  return vec2(a.x + b.x, a.y + b.y)
+
+proc subV2*(a: Vec2, b: Vec2): Vec2 =
+  return vec2(a.x - b.x, a.y - b.y)
+
+proc mulV2*(a: Vec2, s: float32): Vec2 =
+  return vec2(a.x * s, a.y * s)
+
+proc addV3*(a: Vec3, b: Vec3): Vec3 =
+  return vec3(a.x + b.x, a.y + b.y, a.z + b.z)
+
+proc subV3*(a: Vec3, b: Vec3): Vec3 =
+  return vec3(a.x - b.x, a.y - b.y, a.z - b.z)
+
+proc mulV3*(a: Vec3, s: float32): Vec3 =
+  return vec3(a.x * s, a.y * s, a.z * s)
+
+proc negV3*(a: Vec3): Vec3 =
+  return vec3(Zero - a.x, Zero - a.y, Zero - a.z)
+
+proc addV4*(a: Vec4, b: Vec4): Vec4 =
+  return vec4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w)
+
+proc subV4*(a: Vec4, b: Vec4): Vec4 =
+  return vec4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w)
+
+proc mulV4*(a: Vec4, s: float32): Vec4 =
+  return vec4(a.x * s, a.y * s, a.z * s, a.w * s)
+
+proc dotV3*(a: Vec3, b: Vec3): float32 =
+  return a.x * b.x + a.y * b.y + a.z * b.z
+
+proc crossV3*(a: Vec3, b: Vec3): Vec3 =
+  ## Векторное произведение: нормаль к плоскости a и b.
+  return vec3(a.y * b.z - a.z * b.y,
+              a.z * b.x - a.x * b.z,
+              a.x * b.y - a.y * b.x)
+
+proc lengthV3*(a: Vec3): float32 =
+  return sqrtf(dotV3(a, a))
+
+proc normalizeV3*(a: Vec3): Vec3 =
+  ## Единичный вектор того же направления. Нулевой вектор остаётся нулевым.
+  let ln = lengthV3(a)
+  if ln <= 1e-8:
+    return a
+  return mulV3(a, One / ln)
+
+# ---------------------------------------------------------------------------
+# Матрицы
+# ---------------------------------------------------------------------------
+
+proc identity*(): Mat4 =
+  ## Единичная матрица.
+  var out = Mat4()
+  out.m[0][0] = 1.0
+  out.m[1][1] = 1.0
+  out.m[2][2] = 1.0
+  out.m[3][3] = 1.0
+  return out
+
+proc matMul*(a: Mat4, b: Mat4): Mat4 =
+  ## Произведение матриц: (a * b) применяется как «сначала b, потом a».
+  var out = Mat4()
+  var c = 0
+  while c < 4:
+    var r = 0
+    while r < 4:
+      var sum: float32 = 0.0
+      var k = 0
+      while k < 4:
+        sum = sum + a.m[k][r] * b.m[c][k]
+        k = k + 1
+      out.m[c][r] = sum
+      r = r + 1
+    c = c + 1
+  return out
+
+proc matMulVec4*(m: Mat4, v: Vec4): Vec4 =
+  ## Умножение матрицы на вектор-столбец.
+  var out = Vec4()
+  out.x = m.m[0][0] * v.x + m.m[1][0] * v.y + m.m[2][0] * v.z + m.m[3][0] * v.w
+  out.y = m.m[0][1] * v.x + m.m[1][1] * v.y + m.m[2][1] * v.z + m.m[3][1] * v.w
+  out.z = m.m[0][2] * v.x + m.m[1][2] * v.y + m.m[2][2] * v.z + m.m[3][2] * v.w
+  out.w = m.m[0][3] * v.x + m.m[1][3] * v.y + m.m[2][3] * v.z + m.m[3][3] * v.w
+  return out
+
+proc transpose*(m: Mat4): Mat4 =
+  ## Транспонирование: бэкенд Direct3D 11 передаёт шейдеру именно её.
+  var out = Mat4()
+  var c = 0
+  while c < 4:
+    var r = 0
+    while r < 4:
+      out.m[c][r] = m.m[r][c]
+      r = r + 1
+    c = c + 1
+  return out
+
+proc translation*(v: Vec3): Mat4 =
+  ## Перенос.
+  var out = identity()
+  out.m[3][0] = v.x
+  out.m[3][1] = v.y
+  out.m[3][2] = v.z
+  return out
+
+proc scaling*(s: Vec3): Mat4 =
+  ## Масштаб по осям.
+  var out = identity()
+  out.m[0][0] = s.x
+  out.m[1][1] = s.y
+  out.m[2][2] = s.z
+  return out
+
+proc rotation*(axis: Vec3, angle: float32): Mat4 =
+  ## Вращение вокруг оси на угол в радианах (правая система, против часовой
+  ## стрелки, если смотреть с конца оси).
+  let a = normalizeV3(axis)
+  let c = cosf(angle)
+  let s = sinf(angle)
+  let t = One - c
+  var out = identity()
+  out.m[0][0] = t * a.x * a.x + c
+  out.m[0][1] = t * a.x * a.y + s * a.z
+  out.m[0][2] = t * a.x * a.z - s * a.y
+  out.m[1][0] = t * a.x * a.y - s * a.z
+  out.m[1][1] = t * a.y * a.y + c
+  out.m[1][2] = t * a.y * a.z + s * a.x
+  out.m[2][0] = t * a.x * a.z + s * a.y
+  out.m[2][1] = t * a.y * a.z - s * a.x
+  out.m[2][2] = t * a.z * a.z + c
+  return out
+
+proc rotationX*(angle: float32): Mat4 =
+  return rotation(vec3(1.0, 0.0, 0.0), angle)
+
+proc rotationY*(angle: float32): Mat4 =
+  return rotation(vec3(0.0, 1.0, 0.0), angle)
+
+proc rotationZ*(angle: float32): Mat4 =
+  return rotation(vec3(0.0, 0.0, 1.0), angle)
+
+proc lookAt*(eye: Vec3, center: Vec3, up: Vec3): Mat4 =
+  ## Матрица вида «камера в eye смотрит в center».
+  let f = normalizeV3(subV3(center, eye))
+  let s = normalizeV3(crossV3(f, up))
+  let u = crossV3(s, f)
+  var out = identity()
+  out.m[0][0] = s.x
+  out.m[1][0] = s.y
+  out.m[2][0] = s.z
+  out.m[0][1] = u.x
+  out.m[1][1] = u.y
+  out.m[2][1] = u.z
+  out.m[0][2] = Zero - f.x
+  out.m[1][2] = Zero - f.y
+  out.m[2][2] = Zero - f.z
+  out.m[3][0] = Zero - dotV3(s, eye)
+  out.m[3][1] = Zero - dotV3(u, eye)
+  out.m[3][2] = dotV3(f, eye)
+  return out
+
+proc perspective*(fovY: float32, aspect: float32, nearPlane: float32,
+                  farPlane: float32): Mat4 =
+  ## Перспективная проекция для depth range [0, 1] — как в Direct3D и
+  ## Vulkan. OpenGL-бэкенд сам переводит её в [-1, 1].
+  let f = One / tanf(fovY * 0.5)
+  var out = identity()
+  out.m[0][0] = f / aspect
+  out.m[1][1] = f
+  out.m[2][2] = farPlane / (nearPlane - farPlane)
+  out.m[2][3] = Zero - One
+  out.m[3][2] = (nearPlane * farPlane) / (nearPlane - farPlane)
+  out.m[3][3] = 0.0
+  return out
+
+proc orthographic*(left: float32, right: float32, bottom: float32,
+                   top: float32, nearPlane: float32,
+                   farPlane: float32): Mat4 =
+  ## Ортографическая проекция для depth range [0, 1].
+  var out = identity()
+  out.m[0][0] = Two / (right - left)
+  out.m[1][1] = Two / (top - bottom)
+  out.m[2][2] = One / (nearPlane - farPlane)
+  out.m[3][0] = (Zero - (right + left)) / (right - left)
+  out.m[3][1] = (Zero - (top + bottom)) / (top - bottom)
+  out.m[3][2] = nearPlane / (nearPlane - farPlane)
+  return out
+
+# ---------------------------------------------------------------------------
+# Кватернионы и углы
+# ---------------------------------------------------------------------------
+
+proc quatFromAxisAngle*(axis: Vec3, angle: float32): Quat =
+  ## Кватернион поворота вокруг оси.
+  let a = normalizeV3(axis)
+  let half = angle * 0.5
+  let s = sinf(half)
+  return Quat(x: a.x * s, y: a.y * s, z: a.z * s, w: cosf(half))
+
+proc normalizeQuat*(q: Quat): Quat =
+  ## Единичный кватернион: только такие задают вращение.
+  let ln = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+  if ln <= 1e-8:
+    return Quat(x: 0.0, y: 0.0, z: 0.0, w: 1.0)
+  return Quat(x: q.x / ln, y: q.y / ln, z: q.z / ln, w: q.w / ln)
+
+proc quatMul*(a: Quat, b: Quat): Quat =
+  ## Композиция поворотов: сначала b, затем a.
+  return Quat(
+    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z)
+
+proc quatToMat4*(q: Quat): Mat4 =
+  ## Матрица вращения из кватерниона.
+  let n = normalizeQuat(q)
+  var out = identity()
+  out.m[0][0] = One - Two * (n.y * n.y + n.z * n.z)
+  out.m[0][1] = Two * (n.x * n.y + n.z * n.w)
+  out.m[0][2] = Two * (n.x * n.z - n.y * n.w)
+  out.m[1][0] = Two * (n.x * n.y - n.z * n.w)
+  out.m[1][1] = One - Two * (n.x * n.x + n.z * n.z)
+  out.m[1][2] = Two * (n.y * n.z + n.x * n.w)
+  out.m[2][0] = Two * (n.x * n.z + n.y * n.w)
+  out.m[2][1] = Two * (n.y * n.z - n.x * n.w)
+  out.m[2][2] = One - Two * (n.x * n.x + n.y * n.y)
+  return out
+
+proc radians*(degrees: float32): float32 =
+  return degrees * (float32(Pi) / 180.0)
+
+proc degrees*(radians: float32): float32 =
+  return radians * (OneEighty / float32(Pi))
+
+proc clampF*(value: float32, low: float32, high: float32): float32 =
+  ## Ограничение значения отрезком.
+  if value < low:
+    return low
+  if value > high:
+    return high
+  return value
