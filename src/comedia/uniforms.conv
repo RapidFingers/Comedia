@@ -2,7 +2,7 @@
 
 ## Униформа: раскладка блока и упаковка значений.
 ##
-## Порт раздела униформ `Nimedia/src/gfx/api.nim` (UniformLayout,
+## Порт раздела униформ библиотеки на Nim (UniformLayout,
 ## UniformKind, UniformEntry, uniformLayout, packUniforms, f1..f4, m4).
 ##
 ## Раскладка считается по правилам std140 (Vulkan и OpenGL) и по тем же

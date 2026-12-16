@@ -1,6 +1,6 @@
-# Comedia — порт Nimedia на Convulsions
+# Comedia — порт на Convulsions
 
-Библиотека `Graphics/Nimedia` (Nim, 9 092 строки, 13 модулей, три GPU-бэкенда)
+Библиотека на Nim (9 092 строки, 13 модулей, три GPU-бэкенда)
 перенесена на язык Convulsions в каталог `Graphics/Comedia`.
 
 Порт охватывает слой, не зависящий от драйвера: типы и описания ресурсов,

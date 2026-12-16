@@ -2,7 +2,7 @@
 
 # Comedia — публичный API: устройство, ресурсы, кадр.
 #
-# Порт `Graphics/Nimedia/src/gfx/api.nim`. В Nim графический API выбирается
+# Порт модуля `gfx/api` библиотеки на Nim. В Nim графический API выбирается
 # при компиляции (`-d:d3d11`), а `Device` — `ref object` с указателем на
 # состояние бэкенда. Здесь бэкенд выбирается аргументом `ApiKind`, `Device` —
 # значение с указателем на состояние бэкенда (`ctx`), а ошибки — `!T` вместо
@@ -58,7 +58,7 @@ proc newDeviceAs*(a: Allocator, window: NativeWindow, options: DeviceOptions,
   ## функций по адресу, а без них GPU-бэкенд не позвать. Внятный отказ лучше
   ## устройства, которое «создалось, но не рисует».
   if window.width <= 0 or window.height <= 0:
-    fail[void](error.Invalid, "Nimedia: у окна нулевой размер")
+    fail[void](error.Invalid, "Comedia: у окна нулевой размер")
   if api == akOpenGL or api == akVulkan:
     fail[void](error.Invalid, "OpenGL и Vulkan не портированы: нужен SPIR-V и загрузчик драйвера")
   var backend = BackendDevice()
@@ -84,7 +84,7 @@ proc requireDevice*(device: Device): !void {.propagate.} =
   ## Устройство должно быть создано: почти каждый вызов API начинается с
   ## этой проверки, чтобы ошибка была внятной, а не падением.
   if device.ctx == nullPointer():
-    fail[void](error.Invalid, "Nimedia: устройство не создано")
+    fail[void](error.Invalid, "Comedia: устройство не создано")
   return
 
 proc closeDevice*(device: var Device): void =

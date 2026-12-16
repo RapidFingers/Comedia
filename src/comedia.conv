@@ -2,7 +2,7 @@
 
 # Comedia — точка входа библиотеки.
 #
-# Порт `Graphics/Nimedia/src/nimmedia.nim`. В Nim входной модуль — это
+# Порт входного модуля библиотеки на Nim. В Nim входной модуль — это
 # `import` + `export` четырёх модулей; в Convulsions — `import` + `export from`.
 #
 #   import comedia

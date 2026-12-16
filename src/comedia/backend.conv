@@ -2,7 +2,7 @@
 
 # Comedia — контракт между публичным API и графическим бэкендом.
 #
-# Порт `Graphics/Nimedia/src/gfx/backend.nim`. В Nim контракт — это
+# Порт модуля `gfx/backend` библиотеки на Nim. В Nim контракт — это
 # `BackendDevice = ref object of RootObj` с 24 `method`, и каждая реализация
 # (D3D11, OpenGL, Vulkan) наследует его.
 #
