@@ -106,10 +106,10 @@ proc colorByte(value: float32): uint8 =
   return uint8(v * 255.0 + 0.5)
 
 proc writeColor(pixels: var Seq[byte], offset: int, format: TextureFormat,
-                color: Color): !void =
+                color: Color): !void {.propagate.} =
   ## Записывает цвет в четыре байта пикселя.
   if formatBytes(format) != 4:
-    try fail[void](error.Invalid, "clear: цвет пишется только в 4-байтовый формат")
+    fail[void](error.Invalid, "clear: цвет пишется только в 4-байтовый формат")
   let r = colorByte(color.r)
   let g = colorByte(color.g)
   let b = colorByte(color.b)
@@ -151,7 +151,7 @@ proc writeDepth(pixels: var Seq[byte], offset: int, format: TextureFormat,
 
 proc clearTextureSlot(slot: var TextureSlot, colorEnabled: bool, color: Color,
                       depthEnabled: bool, depth: float32,
-                      stencilEnabled: bool, stencil: uint32): !void =
+                      stencilEnabled: bool, stencil: uint32): !void {.propagate.} =
   ## Очищает текстурный слот по команде начала прохода.
   let bpp = formatBytes(slot.format)
   let samples = normalizeSamples(int(slot.samples))
@@ -160,7 +160,7 @@ proc clearTextureSlot(slot: var TextureSlot, colorEnabled: bool, color: Color,
   let total = slot.pixels.len
   while offset + perPixel <= total:
     if colorEnabled and not isDepthFormat(slot.format):
-      try writeColor(slot.pixels, offset, slot.format, color)
+      writeColor(slot.pixels, offset, slot.format, color)
     if depthEnabled and isDepthFormat(slot.format):
       var st = 0
       if stencilEnabled:
@@ -211,33 +211,33 @@ proc findBuffer(st: ptr ReferenceState, id: int32): int =
     return 0 - 1
   return int(id)
 
-proc addTextureSlot(st: ptr ReferenceState, texture: Texture): !int32 =
+proc addTextureSlot(st: ptr ReferenceState, texture: Texture): !int32 {.propagate.} =
   ## Кладёт описание текстуры в таблицу и выделяет под неё память.
   let bpp = formatBytes(texture.format)
   if bpp <= 0:
-    try fail[void](error.Invalid, "текстура: неизвестный формат пикселя")
+    fail[void](error.Invalid, "текстура: неизвестный формат пикселя")
   let samples = normalizeSamples(int(texture.samples))
   let bytes = int(texture.width) * int(texture.height) * bpp * samples
   var slot = TextureSlot(alive: true, width: texture.width,
                          height: texture.height, format: texture.format,
                          samples: int32(samples), mipLevels: texture.mipLevels)
-  slot.pixels = try newSeq[byte](st.alloc, bytes)
-  try st.textures.add(slot)
+  slot.pixels = newSeq[byte](st.alloc, bytes)
+  st.textures.add(slot)
   return int32(st.textures.len - 1)
 
-proc buildFrameTargets(st: ptr ReferenceState): !void =
+proc buildFrameTargets(st: ptr ReferenceState): !void {.propagate.} =
   ## Создаёт буфер обмена и буфер глубины под текущий размер устройства.
   var color = Texture(width: st.width, height: st.height,
                       format: tfRGBA8, renderTarget: true, mipLevels: 1,
                       samples: 1, isBackbuffer: true)
-  let colorId = try addTextureSlot(st, color)
+  let colorId = addTextureSlot(st, color)
   var depthFormat = st.options.depthFormat
   if not isDepthFormat(depthFormat):
     depthFormat = tfDepth32
   var depth = Texture(width: st.width, height: st.height,
                       format: depthFormat, depthStencil: true, mipLevels: 1,
                       samples: 1, isBackbuffer: true)
-  let depthId = try addTextureSlot(st, depth)
+  let depthId = addTextureSlot(st, depth)
   st.backbuffer = Texture(dev: cast[pointer](st), id: colorId,
                             width: st.width, height: st.height,
                             format: tfRGBA8, renderTarget: true, mipLevels: 1,
@@ -303,21 +303,21 @@ proc refShutdown(ctx: pointer): void =
     let alloc = st.alloc
     freeBytes(alloc, cast[ptr char](ctx), sizeof(ReferenceState))
 
-proc refResize(ctx: pointer, width: int32, height: int32): !void =
+proc refResize(ctx: pointer, width: int32, height: int32): !void {.propagate.} =
   ## Пересоздаёт буферы обмена под новый размер окна.
   if width <= 0 or height <= 0:
-    try fail[void](error.Invalid, "resize: нулевой размер")
+    fail[void](error.Invalid, "resize: нулевой размер")
   let st = cast[ptr ReferenceState](ctx)
   st.width = width
   st.height = height
-  try buildFrameTargets(st)
+  buildFrameTargets(st)
   return
 
-proc refBeginFrame(ctx: pointer): !Texture =
+proc refBeginFrame(ctx: pointer): !Texture {.propagate.} =
   ## Начинает кадр и отдаёт текстуру буфера обмена.
   let st = cast[ptr ReferenceState](ctx)
   if not isTextureAlive(st.backbuffer):
-    try fail[void](error.Invalid, "beginFrame: буфер обмена не создан")
+    fail[void](error.Invalid, "beginFrame: буфер обмена не создан")
   return st.backbuffer
 
 proc refFrameDepth(ctx: pointer): Texture =
@@ -345,14 +345,14 @@ proc refFlushCommands(ctx: pointer): void =
 # ---------------------------------------------------------------------------
 
 proc refCreateBuffer(ctx: pointer, buffer: var Buffer, data: pointer,
-                     size: int, usage: BufferUsage): !void =
+                     size: int, usage: BufferUsage): !void {.propagate.} =
   let st = cast[ptr ReferenceState](ctx)
   if size <= 0:
-    try fail[void](error.Invalid, "буфер: нулевой размер")
+    fail[void](error.Invalid, "буфер: нулевой размер")
   var slot = BufferSlot(alive: true, kind: buffer.kind, usage: usage,
                         size: size)
-  slot.data = try newSeq[byte](st.alloc, size)
-  try st.buffers.add(slot)
+  slot.data = newSeq[byte](st.alloc, size)
+  st.buffers.add(slot)
   let id = int32(st.buffers.len - 1)
   if data != nullPointer():
     var stored = st.buffers.get(int(id))
@@ -363,26 +363,26 @@ proc refCreateBuffer(ctx: pointer, buffer: var Buffer, data: pointer,
   return
 
 proc refUpdateBuffer(ctx: pointer, buffer: Buffer, data: pointer, size: int,
-                     offset: int): !void =
+                     offset: int): !void {.propagate.} =
   let st = cast[ptr ReferenceState](ctx)
   let index = findBuffer(st, buffer.id)
   if index < 0:
-    try fail[void](error.Invalid, "буфер не создан")
+    fail[void](error.Invalid, "буфер не создан")
   if data == nullPointer():
-    try fail[void](error.Invalid, "updateBuffer: нет данных")
+    fail[void](error.Invalid, "updateBuffer: нет данных")
   if size <= 0 or offset < 0 or offset + size > buffer.size:
-    try fail[void](error.Invalid, "updateBuffer: диапазон за пределами буфера")
+    fail[void](error.Invalid, "updateBuffer: диапазон за пределами буфера")
   var slot = st.buffers.get(index)
   copyRows(slot.data, offset, data, int32(size), 1, 1, 0, 1)
   st.buffers.set(index, slot)
   return
 
 proc refCreateTexture(ctx: pointer, texture: var Texture, data: pointer,
-                      rowPitch: int): !void =
+                      rowPitch: int): !void {.propagate.} =
   let st = cast[ptr ReferenceState](ctx)
   if texture.width <= 0 or texture.height <= 0:
-    try fail[void](error.Invalid, "текстура: нулевой размер")
-  let id = try addTextureSlot(st, texture)
+    fail[void](error.Invalid, "текстура: нулевой размер")
+  let id = addTextureSlot(st, texture)
   var slot = st.textures.get(int(id))
   if data != nullPointer():
     copyRows(slot.pixels, 0, data, slot.width, slot.height,
@@ -393,27 +393,27 @@ proc refCreateTexture(ctx: pointer, texture: var Texture, data: pointer,
   return
 
 proc refUpdateTexture(ctx: pointer, texture: Texture, data: pointer,
-                      rowPitch: int): !void =
+                      rowPitch: int): !void {.propagate.} =
   let st = cast[ptr ReferenceState](ctx)
   let index = findTexture(st, texture.id)
   if index < 0:
-    try fail[void](error.Invalid, "текстура не создана")
+    fail[void](error.Invalid, "текстура не создана")
   if data == nullPointer():
-    try fail[void](error.Invalid, "updateTexture: нет данных")
+    fail[void](error.Invalid, "updateTexture: нет данных")
   var slot = st.textures.get(index)
   copyRows(slot.pixels, 0, data, slot.width, slot.height,
            formatBytes(slot.format), rowPitch, normalizeSamples(int(slot.samples)))
   st.textures.set(index, slot)
   return
 
-proc refReadTexture(a: Allocator, ctx: pointer, texture: Texture): !Seq[byte] =
+proc refReadTexture(a: Allocator, ctx: pointer, texture: Texture): !Seq[byte] {.propagate.} =
   ## Читает содержимое текстуры: мип 0, плотная упаковка, строки сверху вниз.
   let st = cast[ptr ReferenceState](ctx)
   let index = findTexture(st, texture.id)
   if index < 0:
-    try fail[void](error.Invalid, "readTexture: текстура не создана")
+    fail[void](error.Invalid, "readTexture: текстура не создана")
   let slot = st.textures.get(index)
-  var result = try newSeq[byte](a, slot.pixels.len)
+  var result = newSeq[byte](a, slot.pixels.len)
   var i = 0
   let total = slot.pixels.len
   while i < total:
@@ -423,33 +423,33 @@ proc refReadTexture(a: Allocator, ctx: pointer, texture: Texture): !Seq[byte] =
   return result
 
 proc refCreateSampler(ctx: pointer, sampler: var Sampler,
-                      desc: SamplerDesc): !void =
+                      desc: SamplerDesc): !void {.propagate.} =
   let st = cast[ptr ReferenceState](ctx)
-  try st.samplers.add(SamplerSlot(alive: true, desc: desc))
+  st.samplers.add(SamplerSlot(alive: true, desc: desc))
   sampler.dev = cast[pointer](st)
   sampler.id = int32(st.samplers.len - 1)
   return
 
 proc refCreateShader(ctx: pointer, shader: var Shader,
-                     code: ShaderCode): !void =
+                     code: ShaderCode): !void {.propagate.} =
   let st = cast[ptr ReferenceState](ctx)
   if code.source.len == 0 and code.spirv.len == 0:
-    try fail[void](error.Invalid, "шейдер: пустой исходник")
+    fail[void](error.Invalid, "шейдер: пустой исходник")
   var slot = ShaderSlot(alive: true, stage: code.stage,
                         codeBytes: code.source.len)
-  try st.shaders.add(slot)
+  st.shaders.add(slot)
   shader.dev = cast[pointer](st)
   shader.id = int32(st.shaders.len - 1)
   shader.stage = code.stage
   return
 
 proc refCreatePipeline(ctx: pointer, pipeline: var Pipeline,
-                       desc: PipelineDesc): !void =
+                       desc: PipelineDesc): !void {.propagate.} =
   let st = cast[ptr ReferenceState](ctx)
   var slot = PipelineSlot(alive: true, topology: desc.topology,
                           depthTest: desc.depthTest, depthWrite: desc.depthWrite,
                           blend: desc.blend)
-  try st.pipelines.add(slot)
+  st.pipelines.add(slot)
   pipeline.dev = cast[pointer](st)
   pipeline.id = int32(st.pipelines.len - 1)
   return
@@ -565,24 +565,24 @@ proc refVideoMemory(ctx: pointer): VideoMemoryInfo =
 # Операции: исполнение команд
 # ---------------------------------------------------------------------------
 
-proc refExecute(ctx: pointer, cmd: Command, uniformBytes: pointer): !void =
+proc refExecute(ctx: pointer, cmd: Command, uniformBytes: pointer): !void {.propagate.} =
   ## Исполняет одну команду. Порядок команд сохраняется.
   let st = cast[ptr ReferenceState](ctx)
 
   if cmd.kind == ckBeginRenderPass:
     let colorIndex = findTexture(st, cmd.colorTarget.id)
     if colorIndex < 0:
-      try fail[void](error.Invalid, "beginPass: цветовая цель не создана")
+      fail[void](error.Invalid, "beginPass: цветовая цель не создана")
     var colorSlot = st.textures.get(colorIndex)
-    try clearTextureSlot(colorSlot, cmd.clearColorEnabled, cmd.clearColor,
+    clearTextureSlot(colorSlot, cmd.clearColorEnabled, cmd.clearColor,
                      false, 0.0, false, 0)
     st.textures.set(colorIndex, colorSlot)
     let depthIndex = findTexture(st, cmd.depthTarget.id)
     if depthIndex >= 0:
       if not isDepthFormat(cmd.depthTarget.format):
-        try fail[void](error.Invalid, "beginPass: цель глубины имеет цветовой формат")
+        fail[void](error.Invalid, "beginPass: цель глубины имеет цветовой формат")
       var depthSlot = st.textures.get(depthIndex)
-      try clearTextureSlot(depthSlot, false, Color(), cmd.clearDepthEnabled,
+      clearTextureSlot(depthSlot, false, Color(), cmd.clearDepthEnabled,
                        cmd.clearDepth, cmd.clearStencilEnabled,
                        cmd.clearStencil)
       st.textures.set(depthIndex, depthSlot)
@@ -600,20 +600,20 @@ proc refExecute(ctx: pointer, cmd: Command, uniformBytes: pointer): !void =
 
   if cmd.kind == ckBindPipeline:
     if cmd.pipeline.id < 0 or int(cmd.pipeline.id) >= st.pipelines.len:
-      try fail[void](error.Invalid, "bindPipeline: конвейер не создан")
+      fail[void](error.Invalid, "bindPipeline: конвейер не создан")
     let slot = st.pipelines.get(int(cmd.pipeline.id))
     if not slot.alive:
-      try fail[void](error.Invalid, "bindPipeline: конвейер уничтожен")
+      fail[void](error.Invalid, "bindPipeline: конвейер уничтожен")
     return
 
   if cmd.kind == ckBindVertexBuffer:
     if findBuffer(st, cmd.buffer.id) < 0:
-      try fail[void](error.Invalid, "bindVertexBuffer: буфер не создан")
+      fail[void](error.Invalid, "bindVertexBuffer: буфер не создан")
     return
 
   if cmd.kind == ckBindIndexBuffer:
     if findBuffer(st, cmd.buffer.id) < 0:
-      try fail[void](error.Invalid, "bindIndexBuffer: буфер не создан")
+      fail[void](error.Invalid, "bindIndexBuffer: буфер не создан")
     return
 
   if cmd.kind == ckSetUniform:
@@ -622,9 +622,9 @@ proc refExecute(ctx: pointer, cmd: Command, uniformBytes: pointer): !void =
 
   if cmd.kind == ckSetTexture:
     if findTexture(st, cmd.texture.id) < 0:
-      try fail[void](error.Invalid, "setTexture: текстура не создана")
+      fail[void](error.Invalid, "setTexture: текстура не создана")
     if cmd.sampler.id < 0 or int(cmd.sampler.id) >= st.samplers.len:
-      try fail[void](error.Invalid, "setTexture: сэмплер не создан")
+      fail[void](error.Invalid, "setTexture: сэмплер не создан")
     return
 
   if cmd.kind == ckDraw:
@@ -650,7 +650,7 @@ proc refExecute(ctx: pointer, cmd: Command, uniformBytes: pointer): !void =
     let sourceIndex = findTexture(st, cmd.resolveSource.id)
     let targetIndex = findTexture(st, cmd.resolveTarget.id)
     if sourceIndex < 0 or targetIndex < 0:
-      try fail[void](error.Invalid, "resolve: текстура не создана")
+      fail[void](error.Invalid, "resolve: текстура не создана")
     var source = st.textures.get(sourceIndex)
     var target = st.textures.get(targetIndex)
     let bpp = formatBytes(source.format)
@@ -704,22 +704,22 @@ proc referenceOps(): BackendOps =
     execute: refExecute)
 
 proc newReferenceBackend*(a: Allocator, window: NativeWindow,
-                          options: DeviceOptions): !BackendDevice =
+                          options: DeviceOptions): !BackendDevice {.propagate.} =
   ## Создаёт эталонный бэкенд для окна заданного размера.
   if window.width <= 0 or window.height <= 0:
-    try fail[void](error.Invalid, "окно: нулевой размер")
-  let memory = try allocZeroedBytes(a, sizeof(ReferenceState))
+    fail[void](error.Invalid, "окно: нулевой размер")
+  let memory = allocZeroedBytes(a, sizeof(ReferenceState))
   let st = cast[ptr ReferenceState](memory)
   st.alloc = a
-  st.textures = try newSeq[TextureSlot](a, 0)
-  st.buffers = try newSeq[BufferSlot](a, 0)
-  st.samplers = try newSeq[SamplerSlot](a, 0)
-  st.shaders = try newSeq[ShaderSlot](a, 0)
-  st.pipelines = try newSeq[PipelineSlot](a, 0)
+  st.textures = newSeq[TextureSlot](a, 0)
+  st.buffers = newSeq[BufferSlot](a, 0)
+  st.samplers = newSeq[SamplerSlot](a, 0)
+  st.shaders = newSeq[ShaderSlot](a, 0)
+  st.pipelines = newSeq[PipelineSlot](a, 0)
   st.options = options
   st.width = window.width
   st.height = window.height
-  try buildFrameTargets(st)
+  buildFrameTargets(st)
   let info = DeviceInfo(api: akReference, name: "Comedia Reference",
                         apiVersion: "1.0", driverVersion: "cpu")
   return BackendDevice(api: akReference, info: info, width: window.width,

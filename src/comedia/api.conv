@@ -50,7 +50,7 @@ type
     ops*: BackendOps
 
 proc newDeviceAs*(a: Allocator, window: NativeWindow, options: DeviceOptions,
-                  api: ApiKind): !Device =
+                  api: ApiKind): !Device {.propagate.} =
   ## Создаёт устройство для окна под указанный API.
   ##
   ## Портирован только эталонный бэкенд (`akReference`). Для `akDirect3D11`,
@@ -58,18 +58,18 @@ proc newDeviceAs*(a: Allocator, window: NativeWindow, options: DeviceOptions,
   ## функций по адресу, а без них GPU-бэкенд не позвать. Внятный отказ лучше
   ## устройства, которое «создалось, но не рисует».
   if window.width <= 0 or window.height <= 0:
-    try fail[void](error.Invalid, "Nimedia: у окна нулевой размер")
+    fail[void](error.Invalid, "Nimedia: у окна нулевой размер")
   if api == akOpenGL or api == akVulkan:
-    try fail[void](error.Invalid, "OpenGL и Vulkan не портированы: нужен SPIR-V и загрузчик драйвера")
+    fail[void](error.Invalid, "OpenGL и Vulkan не портированы: нужен SPIR-V и загрузчик драйвера")
   var backend = BackendDevice()
   if api == akDirect3D11:
-    backend = try newD3D11Backend(a, window, options)
+    backend = newD3D11Backend(a, window, options)
   else:
-    backend = try newReferenceBackend(a, window, options)
+    backend = newReferenceBackend(a, window, options)
   var device = Device(api: backend.api, info: backend.info, options: options,
                       width: window.width, height: window.height,
                       ctx: backend.ctx, ops: backend.ops)
-  let target = try device.ops.beginFrame(device.ctx)
+  let target = device.ops.beginFrame(device.ctx)
   device.backbuffer = target
   device.depthTarget = device.ops.frameDepth(device.ctx)
   device.frameIndex = 1
@@ -80,11 +80,11 @@ proc newDevice*(a: Allocator, window: NativeWindow,
   ## Создаёт устройство на эталонном бэкенде.
   return newDeviceAs(a, window, options, akReference)
 
-proc requireDevice*(device: Device): !void =
+proc requireDevice*(device: Device): !void {.propagate.} =
   ## Устройство должно быть создано: почти каждый вызов API начинается с
   ## этой проверки, чтобы ошибка была внятной, а не падением.
   if device.ctx == nullPointer():
-    try fail[void](error.Invalid, "Nimedia: устройство не создано")
+    fail[void](error.Invalid, "Nimedia: устройство не создано")
   return
 
 proc closeDevice*(device: var Device): void =
@@ -120,31 +120,31 @@ proc apiNameOf*(device: Device): string =
   ## Имя API, под которое создано устройство.
   return apiName(device.api)
 
-proc checkDevice*(device: Device, resDev: pointer): !void =
+proc checkDevice*(device: Device, resDev: pointer): !void {.propagate.} =
   ## Ресурс принадлежит этому устройству.
   if resDev != device.ctx:
-    try fail[void](error.Invalid, "ресурс принадлежит другому устройству")
+    fail[void](error.Invalid, "ресурс принадлежит другому устройству")
   return
 
 # ---------------------------------------------------------------------------
 # Жизненный цикл кадра
 # ---------------------------------------------------------------------------
 
-proc beginFrame*(device: var Device): !Texture =
+proc beginFrame*(device: var Device): !Texture {.propagate.} =
   ## Начинает кадр и отдаёт текстуру, в которую рисует приложение.
-  try requireDevice(device)
-  let target = try device.ops.beginFrame(device.ctx)
+  requireDevice(device)
+  let target = device.ops.beginFrame(device.ctx)
   device.backbuffer = target
   device.depthTarget = device.ops.frameDepth(device.ctx)
   device.frameIndex = device.frameIndex + 1
   return target
 
-proc endFrame*(device: var Device): !void =
+proc endFrame*(device: var Device): !void {.propagate.} =
   ## Показывает нарисованный кадр.
-  try requireDevice(device)
+  requireDevice(device)
   let params = PresentParams(vsync: device.options.vsync,
                              mode: device.options.presentMode)
-  try device.ops.endFrame(device.ctx, params)
+  device.ops.endFrame(device.ctx, params)
   return
 
 # ---------------------------------------------------------------------------
@@ -152,17 +152,17 @@ proc endFrame*(device: var Device): !void =
 # ---------------------------------------------------------------------------
 
 proc newBuffer*(device: Device, kind: BufferKind, usage: BufferUsage,
-                size: int, stride: int, data: pointer): !Buffer =
+                size: int, stride: int, data: pointer): !Buffer {.propagate.} =
   ## Создаёт буфер и, если передан `data`, загружает в него `size` байт.
   ##
   ## `size` для вершинного и индексного буфера считает приложение: библиотека
   ## не знает, из чего состоит вершина. `stride` — размер одной вершины.
-  try requireDevice(device)
+  requireDevice(device)
   if size <= 0:
-    try fail[void](error.Invalid, "newBuffer: нулевой размер буфера")
+    fail[void](error.Invalid, "newBuffer: нулевой размер буфера")
   var buffer = Buffer(dev: nullPointer(), id: int32(0 - 1), kind: kind, usage: usage,
                       size: size, stride: stride)
-  try device.ops.createBuffer(device.ctx, buffer, data, size, usage)
+  device.ops.createBuffer(device.ctx, buffer, data, size, usage)
   return buffer
 
 proc updateBuffer*(device: Device, buffer: Buffer, data: pointer,
@@ -192,23 +192,23 @@ proc destroyBuffer*(device: Device, buffer: var Buffer): void =
 # ---------------------------------------------------------------------------
 
 proc newTexture*(device: Device, desc: TextureDesc, data: pointer,
-                 rowPitch: int): !Texture =
+                 rowPitch: int): !Texture {.propagate.} =
   ## Создаёт двумерную текстуру.
   ##
   ## `rowPitch` — сколько байт занимает одна строка пикселей в `data`. Ноль
   ## означает плотную упаковку (`width` * размер пикселя).
-  try requireDevice(device)
+  requireDevice(device)
   if desc.width <= 0 or desc.height <= 0:
-    try fail[void](error.Invalid, "newTexture: нулевой размер текстуры")
+    fail[void](error.Invalid, "newTexture: нулевой размер текстуры")
   if not desc.sampled and not desc.renderTarget and not desc.depthStencil:
-    try fail[void](error.Invalid, "newTexture: не задано назначение текстуры")
+    fail[void](error.Invalid, "newTexture: не задано назначение текстуры")
   if desc.depthStencil and not isDepthFormat(desc.format):
-    try fail[void](error.Invalid, "newTexture: назначение tuDepthStencil требует формата глубины")
+    fail[void](error.Invalid, "newTexture: назначение tuDepthStencil требует формата глубины")
   # Мультисэмплинговую текстуру нельзя читать в шейдере: у неё несколько
   # значений на пиксель. Требовать её для выборки — ошибка на месте, а не
   # молчаливая пустота в кадре.
   if desc.samples > 1 and desc.sampled:
-    try fail[void](error.Invalid, "newTexture: мультисэмплинговая текстура не может быть источником выборки")
+    fail[void](error.Invalid, "newTexture: мультисэмплинговая текстура не может быть источником выборки")
   var levels = desc.mipLevels
   if levels < 1:
     levels = 1
@@ -218,7 +218,7 @@ proc newTexture*(device: Device, desc: TextureDesc, data: pointer,
                         depthStencil: desc.depthStencil, mipLevels: int32(levels),
                         samples: int32(normalizeSamples(desc.samples)),
                         isBackbuffer: false)
-  try device.ops.createTexture(device.ctx, texture, data, rowPitch)
+  device.ops.createTexture(device.ctx, texture, data, rowPitch)
   return texture
 
 proc newColorTexture*(device: Device, width: int, height: int,
@@ -247,7 +247,7 @@ proc updateTexture*(device: Device, texture: Texture, data: pointer,
   try device.ops.updateTexture(device.ctx, texture, data, rowPitch)
   return
 
-proc readTexture*(a: Allocator, device: Device, texture: Texture): !Seq[byte] =
+proc readTexture*(a: Allocator, device: Device, texture: Texture): !Seq[byte] {.propagate.} =
   ## Читает содержимое текстуры в память: ровно мип 0, плотная упаковка,
   ## строки сверху вниз.
   ##
@@ -257,16 +257,16 @@ proc readTexture*(a: Allocator, device: Device, texture: Texture): !Seq[byte] =
   ##
   ## Ограничения: мультисэмплинговую цель нужно сперва свести (`resolve`) в
   ## обычную текстуру; глубину читать нельзя; мип-уровни не читаются.
-  try requireDevice(device)
+  requireDevice(device)
   if texture.dev == nullPointer():
-    try fail[void](error.Invalid, "readTexture: текстура не создана")
+    fail[void](error.Invalid, "readTexture: текстура не создана")
   if texture.width <= 0 or texture.height <= 0:
-    try fail[void](error.Invalid, "readTexture: нулевой размер текстуры")
+    fail[void](error.Invalid, "readTexture: нулевой размер текстуры")
   if texture.samples > 1:
-    try fail[void](error.Invalid, "readTexture: мультисэмплинговую текстуру нужно сначала свести resolve")
+    fail[void](error.Invalid, "readTexture: мультисэмплинговую текстуру нужно сначала свести resolve")
   if isDepthFormat(texture.format):
-    try fail[void](error.Invalid, "readTexture: формат глубины не читается")
-  try checkDevice(device, texture.dev)
+    fail[void](error.Invalid, "readTexture: формат глубины не читается")
+  checkDevice(device, texture.dev)
   return device.ops.readTexture(a, device.ctx, texture)
 
 proc destroyTexture*(device: Device, texture: var Texture): void =
@@ -280,11 +280,11 @@ proc destroyTexture*(device: Device, texture: var Texture): void =
 # Сэмплеры, шейдеры, пайплайны
 # ---------------------------------------------------------------------------
 
-proc newSampler*(device: Device, desc: SamplerDesc): !Sampler =
+proc newSampler*(device: Device, desc: SamplerDesc): !Sampler {.propagate.} =
   ## Создаёт состояние выборки текстуры.
-  try requireDevice(device)
+  requireDevice(device)
   var sampler = Sampler(dev: nullPointer(), id: int32(0 - 1))
-  try device.ops.createSampler(device.ctx, sampler, desc)
+  device.ops.createSampler(device.ctx, sampler, desc)
   return sampler
 
 proc destroySampler*(device: Device, sampler: var Sampler): void =
@@ -296,7 +296,7 @@ proc destroySampler*(device: Device, sampler: var Sampler): void =
 
 proc newShader*(device: Device, stage: ShaderStage, source: string,
                 path: string, entryPoint: string,
-                spirv: Seq[uint32]): !Shader =
+                spirv: Seq[uint32]): !Shader {.propagate.} =
   ## Компилирует шейдер.
   ##
   ## `source` — исходник HLSL (Direct3D 11) или GLSL (OpenGL). Vulkan
@@ -306,13 +306,13 @@ proc newShader*(device: Device, stage: ShaderStage, source: string,
   ## У эталонного бэкенда компиляции нет: он проверяет, что исходник не пуст,
   ## и учитывает его размер в сводке памяти. Это ровно та часть контракта,
   ## которая проверяема без драйвера.
-  try requireDevice(device)
+  requireDevice(device)
   if source.len == 0 and spirv.len == 0:
-    try fail[void](error.Invalid, "newShader: пустой исходник шейдера")
+    fail[void](error.Invalid, "newShader: пустой исходник шейдера")
   var code = ShaderCode(stage: stage, source: source, path: path,
                         entryPoint: entryPoint, spirv: spirv)
   var shader = Shader(dev: nullPointer(), id: int32(0 - 1), stage: stage)
-  try device.ops.createShader(device.ctx, shader, code)
+  device.ops.createShader(device.ctx, shader, code)
   return shader
 
 proc newVertexShader*(device: Device, source: string): !Shader =
@@ -328,49 +328,49 @@ proc destroyShader*(device: Device, shader: var Shader): void =
     shader.id = int32(0 - 1)
     shader.dev = nullPointer()
 
-proc newPipeline*(device: Device, desc: PipelineDesc): !Pipeline =
+proc newPipeline*(device: Device, desc: PipelineDesc): !Pipeline {.propagate.} =
   ## Собирает графический конвейер.
   ##
   ## Проверки здесь заменяют молчаливые ошибки драйвера: несовпадение
   ## форматов или отсутствие шейдеров почти всегда означают пустой кадр, и
   ## найти причину потом трудно.
-  try requireDevice(device)
+  requireDevice(device)
   if not isShaderAlive(desc.vertexShader):
-    try fail[void](error.Invalid, "newPipeline: нет вершинного шейдера")
+    fail[void](error.Invalid, "newPipeline: нет вершинного шейдера")
   if not isShaderAlive(desc.fragmentShader) and desc.topology != ptPointList:
-    try fail[void](error.Invalid, "newPipeline: нет фрагментного шейдера")
+    fail[void](error.Invalid, "newPipeline: нет фрагментного шейдера")
   if isShaderAlive(desc.hullShader) != isShaderAlive(desc.domainShader):
-    try fail[void](error.Invalid, "newPipeline: тесселяция требует и hull-, и domain-шейдер")
-  try checkDevice(device, desc.vertexShader.dev)
+    fail[void](error.Invalid, "newPipeline: тесселяция требует и hull-, и domain-шейдер")
+  checkDevice(device, desc.vertexShader.dev)
   # Нулевой stride допустим: конвейеру без вершинного буфера (вывод текстуры
   # квадом, полноэкранный эффект) вершины не нужны — позиции считает шейдер из
   # SV_VertexID.
   if desc.layout.stride < 0:
-    try fail[void](error.Invalid, "newPipeline: отрицательный stride вершин")
+    fail[void](error.Invalid, "newPipeline: отрицательный stride вершин")
   let attributeCount = desc.layout.attributes.len
   if desc.layout.stride == 0 and attributeCount > 0:
-    try fail[void](error.Invalid, "newPipeline: атрибуты вершин без stride")
+    fail[void](error.Invalid, "newPipeline: атрибуты вершин без stride")
   var usesInstanceData = false
   var i = 0
   while i < attributeCount:
     let attr = desc.layout.attributes.get(i)
     if attr.slot < 0 or attr.slot > 1:
-      try fail[void](error.Invalid, "newPipeline: атрибут объявлен в слоте вне 0..1")
+      fail[void](error.Invalid, "newPipeline: атрибут объявлен в слоте вне 0..1")
     if attr.step == vsVertex and attr.slot != 0:
-      try fail[void](error.Invalid, "newPipeline: вершинный атрибут объявлен в слоте 1")
+      fail[void](error.Invalid, "newPipeline: вершинный атрибут объявлен в слоте 1")
     if attr.step == vsInstance and attr.slot != 1:
-      try fail[void](error.Invalid, "newPipeline: инстансный атрибут объявлен в слоте 0")
+      fail[void](error.Invalid, "newPipeline: инстансный атрибут объявлен в слоте 0")
     if attr.slot == 1:
       usesInstanceData = true
     i = i + 1
   if usesInstanceData and desc.layout.instanceStride <= 0:
-    try fail[void](error.Invalid, "newPipeline: атрибуты слота 1 без instanceStride")
+    fail[void](error.Invalid, "newPipeline: атрибуты слота 1 без instanceStride")
   if not usesInstanceData and desc.layout.instanceStride > 0:
-    try fail[void](error.Invalid, "newPipeline: instanceStride задан, но слот 1 не читается")
+    fail[void](error.Invalid, "newPipeline: instanceStride задан, но слот 1 не читается")
   if desc.sampleCount < 1:
-    try fail[void](error.Invalid, "newPipeline: sampleCount < 1")
+    fail[void](error.Invalid, "newPipeline: sampleCount < 1")
   var pipeline = Pipeline(dev: nullPointer(), id: int32(0 - 1))
-  try device.ops.createPipeline(device.ctx, pipeline, desc)
+  device.ops.createPipeline(device.ctx, pipeline, desc)
   return pipeline
 
 proc destroyPipeline*(device: Device, pipeline: var Pipeline): void =

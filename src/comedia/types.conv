@@ -529,13 +529,13 @@ proc sampleCountOf*(desc: TextureDesc): int =
 # Проверки
 # ---------------------------------------------------------------------------
 
-proc checkSameDevice*(a: pointer, b: pointer): !void =
+proc checkSameDevice*(a: pointer, b: pointer): !void {.propagate.} =
   ## Ресурсы разных устройств нельзя смешивать.
   ##
   ## Проверка идёт до вызова бэкенда: у разных устройств отдельные таблицы
   ## ресурсов, и перепутанный идентификатор слота дал бы чужой ресурс.
   if a != b:
-    try fail[void](error.Invalid, "ресурс принадлежит другому устройству")
+    fail[void](error.Invalid, "ресурс принадлежит другому устройству")
   return
 
 proc requireResource*(dev: pointer, what: pointer): !void =

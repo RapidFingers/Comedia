@@ -136,57 +136,57 @@ proc buildMvp(width: int32, height: int32, angle: float32): Mat4 =
   let projection = perspective(radians(55.0), aspect, 0.1, 100.0)
   return matMul(projection, matMul(view, model))
 
-proc main(): !void =
+proc main(): !void {.propagate.} =
   let a = cAllocator()
-  var win = try newWindow("Comedia: вращающийся куб", 800, 600)
+  var win = newWindow("Comedia: вращающийся куб", 800, 600)
   defer: win.closeWindow()
   let width = win.clientWidth()
   let height = win.clientHeight()
   let window = NativeWindow(handle: win.hwnd, width: width, height: height)
-  var device = try newDeviceAs(a, window, defaultDeviceOptions(),
+  var device = newDeviceAs(a, window, defaultDeviceOptions(),
                                akDirect3D11)
   defer: closeDevice(device)
   if hasConsole():
-    try print("устройство: {}\n", apiNameOf(device))
+    print("устройство: {}\n", apiNameOf(device))
 
   # --- геометрия ---------------------------------------------------------
-  var vertices = try newSeq[float32](a, 24 * 5)
+  var vertices = newSeq[float32](a, 24 * 5)
   defer: vertices.destroy()
-  var indices = try newSeq[uint32](a, 36)
+  var indices = newSeq[uint32](a, 36)
   defer: indices.destroy()
   fillCube(vertices, indices)
   let vertexSlice = vertices.asSlice()
   let indexSlice = indices.asSlice()
-  let vertexBuffer = try newBuffer(device, bkVertex, buStatic,
+  let vertexBuffer = newBuffer(device, bkVertex, buStatic,
                                    vertexSlice.len * 4, 20,
                                    cast[pointer](vertexSlice.data))
-  let indexBuffer = try newBuffer(device, bkIndex, buStatic,
+  let indexBuffer = newBuffer(device, bkIndex, buStatic,
                                   indexSlice.len * 4, 4,
                                   cast[pointer](indexSlice.data))
 
   # --- текстура ----------------------------------------------------------
-  var texturePixels = try newSeq[byte](a, 8 * 8 * 4)
+  var texturePixels = newSeq[byte](a, 8 * 8 * 4)
   defer: texturePixels.destroy()
   fillChecker(texturePixels)
   let pixelSlice = texturePixels.asSlice()
   let textureDesc = TextureDesc(width: 8, height: 8, format: tfRGBA8,
                                 sampled: true, renderTarget: false,
                                 depthStencil: false, mipLevels: 1, samples: 1)
-  var texture = try newTexture(device, textureDesc,
+  var texture = newTexture(device, textureDesc,
                                cast[pointer](pixelSlice.data), 8 * 4)
   defer: destroyTexture(device, texture)
-  var sampler = try newSampler(device, defaultSamplerDesc())
+  var sampler = newSampler(device, defaultSamplerDesc())
   defer: destroySampler(device, sampler)
 
   # --- шейдеры и пайплайн ------------------------------------------------
-  var vs = try newShader(device, ssVertex, VertexShaderSource, "", "VSMain",
+  var vs = newShader(device, ssVertex, VertexShaderSource, "", "VSMain",
                          Seq[uint32]())
   defer: destroyShader(device, vs)
-  var fs = try newShader(device, ssFragment, FragmentShaderSource, "", "PSMain",
+  var fs = newShader(device, ssFragment, FragmentShaderSource, "", "PSMain",
                          Seq[uint32]())
   defer: destroyShader(device, fs)
   var layout = VertexLayout(stride: 20, instanceStride: 0)
-  layout.attributes = try newSeq[VertexAttribute](a, 2)
+  layout.attributes = newSeq[VertexAttribute](a, 2)
   defer: layout.attributes.destroy()
   layout.attributes.set(0, VertexAttribute(semantic: "POSITION",
                                            semanticIndex: 0, format: vfFloat3,
@@ -204,18 +204,18 @@ proc main(): !void =
                                   depthCompare: coLessEqual, blend: bmNone,
                                   colorFormat: tfRGBA8, depthFormat: tfDepth32,
                                   sampleCount: 1, stencilOnly: false)
-  var pipeline = try newPipeline(device, pipelineDesc)
+  var pipeline = newPipeline(device, pipelineDesc)
   defer: destroyPipeline(device, pipeline)
 
   # --- униформа ----------------------------------------------------------
-  var names = try newSeq[string](a, 2)
+  var names = newSeq[string](a, 2)
   defer: names.destroy()
   names.set(0, "mvpM")
   names.set(1, "time1")
-  var layoutDesc = try uniformLayout(a, names)
+  var layoutDesc = uniformLayout(a, names)
   defer: layoutDesc.destroy()
 
-  var cb = try newCommandBuffer(a, device)
+  var cb = newCommandBuffer(a, device)
   defer: destroyCommandBuffer(cb)
 
   var frames = 0
@@ -230,31 +230,31 @@ proc main(): !void =
     # Записи униформы создаются на кадр и освобождаются сразу после упаковки:
     # имена и данные в них — владеющие, и держать их до следующего кадра
     # значит копить по несколько блоков на кадр.
-    var frameEntries = try newSeq[UniformEntry](a, 2)
+    var frameEntries = newSeq[UniformEntry](a, 2)
     frameEntries.set(0, f1("time1", angle))
-    frameEntries.set(1, try m4(a, "mvpM", mvp))
-    var uniformBytes = try packUniforms(a, layoutDesc, frameEntries)
+    frameEntries.set(1, m4(a, "mvpM", mvp))
+    var uniformBytes = packUniforms(a, layoutDesc, frameEntries)
     frameEntries.destroy()
 
-    let target = try beginFrame(device)
-    try beginPassSimple(cb, target, device.depthTarget,
+    let target = beginFrame(device)
+    beginPassSimple(cb, target, device.depthTarget,
                         rgba(0.08, 0.09, 0.12, 1.0))
-    try setViewportFull(cb, device.width, device.height)
-    try bindPipeline(cb, pipeline)
-    try bindVertexBuffer(cb, vertexBuffer, 0, 0)
-    try bindIndexBuffer(cb, indexBuffer, 0)
-    try setUniform(cb, uniformBytes, 0)
-    try setTexture(cb, texture, sampler, 0)
-    try drawIndexed(cb, 36, 0, 0, 1, 0)
-    try endPass(cb)
-    try submit(device, cb)
+    setViewportFull(cb, device.width, device.height)
+    bindPipeline(cb, pipeline)
+    bindVertexBuffer(cb, vertexBuffer, 0, 0)
+    bindIndexBuffer(cb, indexBuffer, 0)
+    setUniform(cb, uniformBytes, 0)
+    setTexture(cb, texture, sampler, 0)
+    drawIndexed(cb, 36, 0, 0, 1, 0)
+    endPass(cb)
+    submit(device, cb)
     uniformBytes.destroy()
 
     # Читать кадр нужно ДО endFrame: Present меняет буфер обмена, и после него
     # readTexture вернёт уже другой (пустой) буфер.
     if frames == 3 and not checked:
       checked = true
-      let pixels = try readTexture(a, device, target)
+      let pixels = readTexture(a, device, target)
       let cx = int(device.width) / 2
       let cy = int(device.height) / 2
       let offset = (cy * int(device.width) + cx) * 4
@@ -263,15 +263,15 @@ proc main(): !void =
       let b = int(pixels.get(offset + 2))
       pixels.destroy()
       if hasConsole():
-        try print("центр кадра: rgb({}, {}, {})\n", r, g, b)
+        print("центр кадра: rgb({}, {}, {})\n", r, g, b)
         if r == 20 and g == 23 and b == 31:
-          try print("внимание: в центре цвет очистки — куб не нарисовался\n")
+          print("внимание: в центре цвет очистки — куб не нарисовался\n")
 
-    try endFrame(device)
+    endFrame(device)
     frames = frames + 1
 
   if hasConsole():
     let stats = memoryStats(device)
-    try print("кадров: {}, буферов: {}, текстур: {}, шейдеров: {}\n", frames,
+    print("кадров: {}, буферов: {}, текстур: {}, шейдеров: {}\n", frames,
               stats.bufferCount, stats.textureCount, stats.shaderCount)
-    try println("cube-ok")
+    println("cube-ok")

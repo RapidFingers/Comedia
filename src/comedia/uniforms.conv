@@ -51,14 +51,14 @@ type
     data*: Seq[float32]
     name*: string
 
-proc uniformLayout*(a: Allocator, names: Seq[string]): !UniformLayout =
+proc uniformLayout*(a: Allocator, names: Seq[string]): !UniformLayout {.propagate.} =
   ## Считает раскладку блока униформы по именам полей.
   ##
   ## Тип поля определяется по последнему символу имени: «1» — float,
   ## «2» — vec2, «3» — vec3, «4» — vec4, «M» — mat4. Так блок описывается
   ## одной строкой имён, не пересчитывая смещения вручную:
   ##
-  ##   let layout = try uniformLayout(a, names(["mvpM", "time1"]))
+  ##   let layout = uniformLayout(a, names(["mvpM", "time1"]))
   ##
   ## при этом layout.size == 80: матрица (64 байта) и float (4 байта),
   ## добитые до 16-байтного выравнивания.
@@ -67,17 +67,17 @@ proc uniformLayout*(a: Allocator, names: Seq[string]): !UniformLayout =
   ## и не освобождает вход. Незнакомый суффикс или имя короче двух символов —
   ## error.Invalid.
   var lay = UniformLayout(size: 0)
-  lay.names = try newSeq[string](a, 0)
+  lay.names = newSeq[string](a, 0)
   errdefer: lay.destroy()
-  lay.offsets = try newSeq[int](a, 0)
-  lay.kinds = try newSeq[UniformKind](a, 0)
+  lay.offsets = newSeq[int](a, 0)
+  lay.kinds = newSeq[UniformKind](a, 0)
 
   var offset = 0
   var i = 0
   while i < names.len:
     let name = names.get(i)
     if name.len < 2:
-      return try fail[UniformLayout](error.Invalid,
+      return fail[UniformLayout](error.Invalid,
         "uniformLayout: имя поля должно заканчиваться типом")
     let nameBytes = name.bytes()
     let suffix = nameBytes.at(name.len - 1)
@@ -99,15 +99,15 @@ proc uniformLayout*(a: Allocator, names: Seq[string]): !UniformLayout =
       kind = ukMat4
       align = 16
     else:
-      return try fail[UniformLayout](error.Invalid,
+      return fail[UniformLayout](error.Invalid,
         "uniformLayout: неизвестный тип поля (ожидается 1, 2, 3, 4 или M)")
     let rem = offset % align
     if rem != 0:
       offset = offset + (align - rem)
-    let copy = try concat(a, name, "")
-    try lay.names.add(copy)
-    try lay.offsets.add(offset)
-    try lay.kinds.add(kind)
+    let copy = concat(a, name, "")
+    lay.names.add(copy)
+    lay.offsets.add(offset)
+    lay.kinds.add(kind)
     if kind == ukFloat1:
       offset = offset + 4
     elif kind == ukFloat2:
@@ -141,7 +141,7 @@ proc fieldCount*(kind: UniformKind): int =
   return 16
 
 proc packUniforms*(a: Allocator, layout: UniformLayout,
-                   values: Seq[UniformEntry]): !Seq[byte] =
+                   values: Seq[UniformEntry]): !Seq[byte] {.propagate.} =
   ## Укладывает значения полей в байты блока униформы.
   ##
   ## На вход идёт набор полей «имя — значение»: порядок не важен, важно,
@@ -153,9 +153,9 @@ proc packUniforms*(a: Allocator, layout: UniformLayout,
   ##
   ## `layout` и `values` — заимствованные: процедура ничего не освобождает.
   if values.len != layout.names.len:
-    return try fail[Seq[byte]](error.Invalid,
+    return fail[Seq[byte]](error.Invalid,
       "packUniforms: число полей не совпадает с раскладкой")
-  var out = try newSeq[byte](a, layout.size)
+  var out = newSeq[byte](a, layout.size)
   errdefer: out.destroy()
 
   var i = 0
@@ -169,18 +169,18 @@ proc packUniforms*(a: Allocator, layout: UniformLayout,
         break
       j = j + 1
     if index < 0:
-      return try fail[Seq[byte]](error.Invalid,
+      return fail[Seq[byte]](error.Invalid,
         "packUniforms: поле отсутствует в раскладке")
     if layout.kinds.get(index) != entry.kind:
-      return try fail[Seq[byte]](error.Invalid,
+      return fail[Seq[byte]](error.Invalid,
         "packUniforms: поле объявлено другим типом")
     let count = fieldCount(entry.kind)
     if entry.data.len != count:
-      return try fail[Seq[byte]](error.Invalid,
+      return fail[Seq[byte]](error.Invalid,
         "packUniforms: неверное число значений поля")
     let off = layout.offsets.get(index)
     if off + count * 4 > layout.size:
-      return try fail[Seq[byte]](error.Invalid,
+      return fail[Seq[byte]](error.Invalid,
         "packUniforms: раскладка меньше объявленного поля")
     var k = 0
     while k < count:
@@ -254,10 +254,10 @@ proc f4*(name: string, x: float32, y: float32, z: float32,
   return UniformEntry(kind: ukFloat4, data: data,
     name: ownedName(cAllocator(), name))
 
-proc m4*(a: Allocator, name: string, value: Mat4): !UniformEntry =
+proc m4*(a: Allocator, name: string, value: Mat4): !UniformEntry {.propagate.} =
   ## Поле униформы типа mat4. Порядок элементов — column-major, как в
   ## comedia/math: HLSL-бэкенд транспонирует матрицу при передаче.
-  var data = try newSeq[float32](a, 16)
+  var data = newSeq[float32](a, 16)
   errdefer: data.destroy()
   var c = 0
   while c < 4:
@@ -266,5 +266,5 @@ proc m4*(a: Allocator, name: string, value: Mat4): !UniformEntry =
       data.set(c * 4 + r, value.m[c][r])
       r = r + 1
     c = c + 1
-  let nm = try concat(a, name, "")
+  let nm = concat(a, name, "")
   return UniformEntry(kind: ukMat4, name: nm, data: data)
